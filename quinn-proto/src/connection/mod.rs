@@ -186,6 +186,8 @@ pub struct Connection {
     /// spoofing key updates.
     next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
     accepted_0rtt: bool,
+    /// Whether the peer has acknowledged a 1-RTT packet, confirming the handshake.
+    handshake_confirmed: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
     /// Negotiated idle timeout
@@ -319,6 +321,7 @@ impl Connection {
             prev_crypto: None,
             next_crypto: None,
             accepted_0rtt: false,
+            handshake_confirmed: false,
             permit_idle_reset: true,
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
@@ -1342,6 +1345,11 @@ impl Connection {
     /// Get a session reference
     pub fn crypto_session(&self) -> &dyn crypto::Session {
         &*self.crypto
+    }
+
+    /// Whether the peer has acknowledged a 1-RTT packet, confirming the handshake.
+    pub fn handshake_confirmed(&self) -> bool {
+        self.handshake_confirmed
     }
 
     /// Whether the connection is in the process of being established
@@ -2831,6 +2839,9 @@ impl Connection {
                     }
                 }
                 Frame::Ack(ack) => {
+                    // A 1-RTT acknowledgement confirms the handshake: the peer
+                    // has our 1-RTT keys and is acknowledging our packets.
+                    self.handshake_confirmed = true;
                     self.on_ack_received(now, SpaceId::Data, ack)?;
                 }
                 Frame::Padding | Frame::Ping => {}

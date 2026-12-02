@@ -616,6 +616,11 @@ impl Connection {
 
     /// A stable identifier for this connection
     ///
+    /// Whether the peer has acknowledged a 1-RTT packet, confirming the handshake.
+    pub fn handshake_confirmed(&self) -> bool {
+        self.0.state.lock("handshake_confirmed").inner.handshake_confirmed()
+    }
+
     /// The transport parameters the peer supplied for this connection.
     ///
     /// Before the handshake has supplied them these are the protocol defaults.
