@@ -1270,6 +1270,18 @@ impl Connection {
         )
     }
 
+    /// Close the connection with a transport-level error code.
+    ///
+    /// This sends a transport CONNECTION_CLOSE frame rather than an
+    /// application close, so the peer reports the failure as a transport
+    /// error. Added by oden; see `third_party` notes in its `THIRD_PARTY.md`.
+    pub fn close_transport(&mut self, now: Instant, error_code: TransportErrorCode, reason: Bytes) {
+        self.close_inner(
+            now,
+            Close::Connection(frame::ConnectionClose { error_code, frame_type: None, reason }),
+        )
+    }
+
     fn close_inner(&mut self, now: Instant, reason: Close) {
         let was_closed = self.state.is_closed();
         if !was_closed {

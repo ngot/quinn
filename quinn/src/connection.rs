@@ -29,7 +29,7 @@ use crate::{
 };
 use proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, EndpointEvent, Side, StreamEvent,
-    StreamId, congestion::Controller,
+    StreamId, TransportErrorCode, congestion::Controller,
 };
 
 /// In-progress connection attempt future
@@ -444,6 +444,16 @@ impl Connection {
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
         let conn = &mut *self.0.state.lock("close");
         conn.close(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
+    }
+
+    /// Close the connection with a transport-level error code.
+    ///
+    /// The peer receives a transport CONNECTION_CLOSE frame and reports the
+    /// failure as `ConnectionError::TransportError`. Added by oden; see
+    /// `THIRD_PARTY.md` in its repository.
+    pub fn close_transport(&self, error_code: TransportErrorCode, reason: &[u8]) {
+        let conn = &mut *self.0.state.lock("close_transport");
+        conn.close_transport(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
     }
 
     /// Transmit `data` as an unreliable, unordered application datagram
@@ -1256,6 +1266,12 @@ impl State {
 
     fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
         self.inner.close(self.runtime.now(), error_code, reason);
+        self.terminate(ConnectionError::LocallyClosed, shared);
+        self.wake();
+    }
+
+    fn close_transport(&mut self, error_code: TransportErrorCode, reason: Bytes, shared: &Shared) {
+        self.inner.close_transport(self.runtime.now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }

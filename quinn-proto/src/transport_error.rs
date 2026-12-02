@@ -52,6 +52,12 @@ impl Code {
     pub fn crypto(code: u8) -> Self {
         Self(0x100 | u64::from(code))
     }
+
+    /// Create a transport error code from its wire value, as an application
+    /// that reports Node's transport error codes needs.
+    pub fn new(code: u64) -> Self {
+        Self(code)
+    }
 }
 
 impl coding::Codec for Code {
