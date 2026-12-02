@@ -141,6 +141,56 @@ macro_rules! make_struct {
 
 apply_params!(make_struct);
 
+/// The peer's transport parameters, as a plain view for embedders.
+#[derive(Debug, Clone)]
+pub struct PeerTransportParameters {
+    pub max_idle_timeout: VarInt,
+    pub max_udp_payload_size: VarInt,
+    pub initial_max_data: VarInt,
+    pub initial_max_stream_data_bidi_local: VarInt,
+    pub initial_max_stream_data_bidi_remote: VarInt,
+    pub initial_max_stream_data_uni: VarInt,
+    pub initial_max_streams_bidi: VarInt,
+    pub initial_max_streams_uni: VarInt,
+    pub ack_delay_exponent: VarInt,
+    pub max_ack_delay: VarInt,
+    pub active_connection_id_limit: VarInt,
+    pub disable_active_migration: bool,
+    pub max_datagram_frame_size: Option<VarInt>,
+    pub initial_src_cid: Option<Vec<u8>>,
+    pub grease_quic_bit: bool,
+    pub min_ack_delay: Option<VarInt>,
+    pub original_dst_cid: Option<Vec<u8>>,
+    pub retry_src_cid: Option<Vec<u8>>,
+    pub stateless_reset_token: Option<Vec<u8>>,
+}
+
+impl From<&TransportParameters> for PeerTransportParameters {
+    fn from(params: &TransportParameters) -> Self {
+        Self {
+            max_idle_timeout: params.max_idle_timeout,
+            max_udp_payload_size: params.max_udp_payload_size,
+            initial_max_data: params.initial_max_data,
+            initial_max_stream_data_bidi_local: params.initial_max_stream_data_bidi_local,
+            initial_max_stream_data_bidi_remote: params.initial_max_stream_data_bidi_remote,
+            initial_max_stream_data_uni: params.initial_max_stream_data_uni,
+            initial_max_streams_bidi: params.initial_max_streams_bidi,
+            initial_max_streams_uni: params.initial_max_streams_uni,
+            ack_delay_exponent: params.ack_delay_exponent,
+            max_ack_delay: params.max_ack_delay,
+            active_connection_id_limit: params.active_connection_id_limit,
+            disable_active_migration: params.disable_active_migration,
+            max_datagram_frame_size: params.max_datagram_frame_size,
+            initial_src_cid: params.initial_src_cid.map(|cid| cid.to_vec()),
+            grease_quic_bit: params.grease_quic_bit,
+            min_ack_delay: params.min_ack_delay,
+            original_dst_cid: params.original_dst_cid.map(|cid| cid.to_vec()),
+            retry_src_cid: params.retry_src_cid.map(|cid| cid.to_vec()),
+            stateless_reset_token: params.stateless_reset_token.map(|token| token.to_vec()),
+        }
+    }
+}
+
 impl TransportParameters {
     pub(crate) fn new(
         config: &TransportConfig,

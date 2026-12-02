@@ -85,6 +85,7 @@ pub use crate::shared::{ConnectionEvent, ConnectionId, EcnCodepoint, EndpointEve
 
 mod transport_error;
 pub use crate::transport_error::{Code as TransportErrorCode, Error as TransportError};
+pub use crate::transport_parameters::PeerTransportParameters;
 
 pub mod congestion;
 

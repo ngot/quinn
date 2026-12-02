@@ -616,6 +616,13 @@ impl Connection {
 
     /// A stable identifier for this connection
     ///
+    /// The transport parameters the peer supplied for this connection.
+    ///
+    /// Before the handshake has supplied them these are the protocol defaults.
+    pub fn peer_transport_params(&self) -> proto::PeerTransportParameters {
+        self.0.state.lock("peer_transport_params").inner.peer_transport_params()
+    }
+
     /// Peer addresses and connection IDs can change, but this value will remain
     /// fixed for the lifetime of the connection.
     pub fn stable_id(&self) -> usize {

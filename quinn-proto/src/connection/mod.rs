@@ -1388,6 +1388,13 @@ impl Connection {
         !self.spaces[SpaceId::Data].pending.is_empty(&self.streams)
     }
 
+    /// The transport parameters the peer supplied for this connection.
+    ///
+    /// Before the handshake has supplied them these are the protocol defaults.
+    pub fn peer_transport_params(&self) -> crate::PeerTransportParameters {
+        (&self.peer_params).into()
+    }
+
     /// Look up whether we're the client or server of this Connection
     pub fn side(&self) -> Side {
         self.side.side()
