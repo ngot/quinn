@@ -616,6 +616,11 @@ impl Connection {
 
     /// A stable identifier for this connection
     ///
+    /// Bytes of a send stream's data acknowledged by the peer.
+    pub fn stream_acked(&self, id: StreamId) -> Option<u64> {
+        self.0.state.lock("stream_acked").inner.stream_acked(id)
+    }
+
     /// The transport parameters the peer supplied for this connection.
     ///
     /// Before the handshake has supplied them these are the protocol defaults.

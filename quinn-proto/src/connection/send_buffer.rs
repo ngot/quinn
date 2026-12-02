@@ -33,6 +33,11 @@ impl SendBuffer {
         Self::default()
     }
 
+    /// The number of bytes acknowledged by the peer.
+    pub(super) fn acked(&self) -> u64 {
+        self.offset - self.unacked_len as u64
+    }
+
     /// Append application data to the end of the stream
     pub(super) fn write(&mut self, data: Bytes) {
         self.unacked_len += data.len();

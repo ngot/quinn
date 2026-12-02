@@ -141,6 +141,11 @@ impl Send {
         self.pending.offset()
     }
 
+    /// Bytes of this stream's data acknowledged by the peer.
+    pub(super) fn acked(&self) -> u64 {
+        self.pending.acked()
+    }
+
     pub(super) fn is_pending(&self) -> bool {
         self.pending.has_unsent_data() || self.fin_pending
     }

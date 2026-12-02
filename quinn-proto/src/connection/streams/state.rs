@@ -1030,6 +1030,13 @@ impl StreamsState {
     }
 }
 
+impl StreamsState {
+    /// Bytes of the given send stream acknowledged by the peer, if it exists.
+    pub fn stream_acked(&self, id: StreamId) -> Option<u64> {
+        self.send.get(&id).and_then(|send| send.as_ref()).map(|send| send.acked())
+    }
+}
+
 #[inline]
 pub(super) fn get_or_insert_send(
     max_data: VarInt,

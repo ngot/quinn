@@ -415,6 +415,11 @@ impl Connection {
         self.endpoint_events.pop_front().map(EndpointEvent)
     }
 
+    /// Bytes of a send stream's data acknowledged by the peer, if it exists.
+    pub fn stream_acked(&self, id: StreamId) -> Option<u64> {
+        self.streams.stream_acked(id)
+    }
+
     /// Provide control over streams
     #[must_use]
     pub fn streams(&mut self) -> Streams<'_> {
