@@ -23,7 +23,7 @@ use crate::{
     cid_generator::ConnectionIdGenerator,
     coding::BufMutExt,
     config::{ClientConfig, EndpointConfig, ServerConfig},
-    connection::{Connection, ConnectionError, SideArgs},
+    connection::{Connection, ConnectionError, LocalSocket, SideArgs},
     crypto::{self, Keys, UnsupportedVersion},
     frame,
     packet::{
@@ -154,6 +154,28 @@ impl Endpoint {
         data: BytesMut,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
+        self.handle_at(now, remote, local_ip, None, ecn, data, buf)
+    }
+
+    /// Process an incoming UDP datagram, knowing which local port received it
+    ///
+    /// This is [`handle`](Self::handle) for an endpoint that is served by several local sockets,
+    /// as when a server advertises a preferred address (RFC 9000 section 9.6): the datagrams of
+    /// a connection may then arrive on a socket other than the one it started on. Paths are told
+    /// apart by their local port as well as by the remote address, and [`Transmit::src_port`]
+    /// names the local port a datagram is to leave from. With `local_port` as `None` this is
+    /// exactly [`handle`](Self::handle).
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_at(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        local_port: Option<u16>,
+        ecn: Option<EcnCodepoint>,
+        data: BytesMut,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let event = match PartialDecode::new(
@@ -165,6 +187,10 @@ impl Endpoint {
             Ok((first_decode, remaining)) => DatagramConnectionEvent {
                 now,
                 remote,
+                local: LocalSocket {
+                    ip: local_ip,
+                    port: local_port,
+                },
                 ecn,
                 first_decode,
                 remaining,
@@ -207,6 +233,7 @@ impl Endpoint {
                     size: buf.len(),
                     segment_size: None,
                     src_ip: local_ip,
+                    src_port: local_port,
                 }));
             }
             Err(e) => {
@@ -215,7 +242,11 @@ impl Endpoint {
             }
         };
 
-        let addresses = FourTuple { remote, local_ip };
+        let addresses = FourTuple {
+            remote,
+            local_ip,
+            local_port,
+        };
         let dst_cid = event.first_decode.dst_cid();
 
         if let Some(route_to) = self.index.get(&addresses, &event.first_decode) {
@@ -331,6 +362,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: addresses.local_ip,
+            src_port: addresses.local_port,
         })
     }
 
@@ -382,6 +414,7 @@ impl Endpoint {
             FourTuple {
                 remote,
                 local_ip: None,
+                local_port: None,
             },
             now,
             tls,
@@ -669,6 +702,10 @@ impl Endpoint {
         match conn.handle_first_packet(
             incoming.received_at,
             incoming.addresses.remote,
+            LocalSocket {
+                ip: incoming.addresses.local_ip,
+                port: incoming.addresses.local_port,
+            },
             incoming.ecn,
             packet_number,
             incoming.packet,
@@ -792,6 +829,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: incoming.addresses.local_ip,
+            src_port: incoming.addresses.local_port,
         })
     }
 
@@ -836,6 +874,7 @@ impl Endpoint {
             rem_cid,
             addresses.remote,
             addresses.local_ip,
+            addresses.local_port,
             tls,
             self.local_cid_generator.as_ref(),
             now,
@@ -906,6 +945,7 @@ impl Endpoint {
             size: buf.len(),
             segment_size: None,
             src_ip: addresses.local_ip,
+            src_port: addresses.local_port,
         }
     }
 
@@ -1354,6 +1394,8 @@ impl ResetTokenTable {
 #[derive(Hash, Eq, PartialEq, Debug, Copy, Clone)]
 struct FourTuple {
     remote: SocketAddr,
-    // A single socket can only listen on a single port, so no need to store it explicitly
     local_ip: Option<IpAddr>,
+    /// Only known when the socket reports it; a single socket listens on a single port, so it
+    /// matters only for an endpoint served by several sockets
+    local_port: Option<u16>,
 }

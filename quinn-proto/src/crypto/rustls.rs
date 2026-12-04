@@ -66,7 +66,10 @@ impl crypto::Session for TlsSession {
                 Connection::Client(_) => None,
                 Connection::Server(ref session) => session.server_name().map(|x| x.into()),
             },
-            negotiated_key_exchange_group: self.inner.negotiated_key_exchange_group().map(|group| group.name()),
+            negotiated_key_exchange_group: self
+                .inner
+                .negotiated_key_exchange_group()
+                .map(|group| group.name()),
         }))
     }
 

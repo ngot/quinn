@@ -1,4 +1,7 @@
-use std::{cmp, net::SocketAddr};
+use std::{
+    cmp,
+    net::{IpAddr, SocketAddr},
+};
 
 use tracing::trace;
 
@@ -12,9 +15,28 @@ use crate::{Duration, Instant, TIMER_GRANULARITY, TransportConfig, congestion, p
 #[cfg(feature = "qlog")]
 use qlog::events::quic::MetricsUpdated;
 
+/// The local end of a path, as far as the socket reports it
+///
+/// Only the port tells local sockets apart: the IP address of a datagram is not part of a path's
+/// identity, since a host with several addresses on one interface may answer on any of them.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LocalSocket {
+    pub(crate) ip: Option<IpAddr>,
+    pub(crate) port: Option<u16>,
+}
+
+impl LocalSocket {
+    /// Whether `self` and `other` both name a port, and it is not the same one
+    pub(crate) fn differs(&self, other: &Self) -> bool {
+        matches!((self.port, other.port), (Some(a), Some(b)) if a != b)
+    }
+}
+
 /// Description of a particular network path
 pub(super) struct PathData {
     pub(super) remote: SocketAddr,
+    /// The local socket this path is sent from and received on
+    pub(super) local: LocalSocket,
     pub(super) rtt: RttEstimator,
     /// Whether we're enabling ECN on outgoing packets
     pub(super) sending_ecn: bool,
@@ -69,6 +91,7 @@ impl PathData {
             .build(now, config.get_initial_mtu());
         Self {
             remote,
+            local: LocalSocket::default(),
             rtt: RttEstimator::new(config.initial_rtt),
             sending_ecn: true,
             pacing: Pacer::new(
@@ -117,6 +140,7 @@ impl PathData {
         let smoothed_rtt = prev.rtt.get();
         Self {
             remote,
+            local: prev.local,
             rtt: prev.rtt,
             pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
             sending_ecn: true,
@@ -134,6 +158,11 @@ impl PathData {
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
         }
+    }
+
+    /// Whether a datagram from `remote` that arrived on `local` belongs to this path
+    pub(super) fn is_at(&self, remote: SocketAddr, local: &LocalSocket) -> bool {
+        self.remote == remote && !self.local.differs(local)
     }
 
     /// Resets RTT, congestion control, pacing and MTU states.
@@ -360,15 +389,19 @@ pub(crate) struct PathResponses {
 }
 
 impl PathResponses {
-    pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr) {
+    pub(crate) fn push(&mut self, packet: u64, token: u64, remote: SocketAddr, local: LocalSocket) {
         /// Arbitrary permissive limit to prevent abuse
         const MAX_PATH_RESPONSES: usize = 16;
         let response = PathResponse {
             packet,
             token,
             remote,
+            local,
         };
-        let existing = self.pending.iter_mut().find(|x| x.remote == remote);
+        let existing = self
+            .pending
+            .iter_mut()
+            .find(|x| x.remote == remote && !x.local.differs(&local));
         if let Some(existing) = existing {
             // Update a queued response
             if existing.packet <= packet {
@@ -385,20 +418,24 @@ impl PathResponses {
         }
     }
 
-    pub(crate) fn pop_off_path(&mut self, remote: SocketAddr) -> Option<(u64, SocketAddr)> {
+    pub(crate) fn pop_off_path(
+        &mut self,
+        remote: SocketAddr,
+        local: &LocalSocket,
+    ) -> Option<(u64, SocketAddr, LocalSocket)> {
         let response = *self.pending.last()?;
-        if response.remote == remote {
+        if response.remote == remote && !response.local.differs(local) {
             // We don't bother searching further because we expect that the on-path response will
             // get drained in the immediate future by a call to `pop_on_path`
             return None;
         }
         self.pending.pop();
-        Some((response.token, response.remote))
+        Some((response.token, response.remote, response.local))
     }
 
-    pub(crate) fn pop_on_path(&mut self, remote: SocketAddr) -> Option<u64> {
+    pub(crate) fn pop_on_path(&mut self, remote: SocketAddr, local: &LocalSocket) -> Option<u64> {
         let response = *self.pending.last()?;
-        if response.remote != remote {
+        if response.remote != remote || response.local.differs(local) {
             // We don't bother searching further because we expect that the off-path response will
             // get drained in the immediate future by a call to `pop_off_path`
             return None;
@@ -419,6 +456,8 @@ struct PathResponse {
     token: u64,
     /// The address the corresponding PATH_CHALLENGE was received from
     remote: SocketAddr,
+    /// The local socket the corresponding PATH_CHALLENGE was received on
+    local: LocalSocket,
 }
 
 /// Summary statistics of packets that have been sent on a particular path, but which have not yet

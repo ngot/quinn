@@ -60,6 +60,7 @@ mod packet_crypto;
 use packet_crypto::{PrevCrypto, ZeroRttCrypto};
 
 mod paths;
+pub(crate) use paths::LocalSocket;
 pub use paths::RttEstimator;
 use paths::{PathData, PathResponses};
 
@@ -150,6 +151,10 @@ pub struct Connection {
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
+    /// Where the path being validated came from, for [`Event::PathValidation`]
+    path_change: Option<PathChange>,
+    /// A client received HANDSHAKE_DONE and is to move to the server's preferred address
+    pending_preferred_migration: bool,
     state: State,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
@@ -256,6 +261,7 @@ impl Connection {
         rem_cid: ConnectionId,
         remote: SocketAddr,
         local_ip: Option<IpAddr>,
+        local_port: Option<u16>,
         crypto: Box<dyn crypto::Session>,
         cid_gen: &dyn ConnectionIdGenerator,
         now: Instant,
@@ -289,11 +295,20 @@ impl Connection {
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
-            path: PathData::new(remote, allow_mtud, None, 0, now, &config),
+            path: {
+                let mut path = PathData::new(remote, allow_mtud, None, 0, now, &config);
+                path.local = LocalSocket {
+                    ip: local_ip,
+                    port: local_port,
+                };
+                path
+            },
             path_counter: 0,
             allow_mtud,
             local_ip,
             prev_path: None,
+            path_change: None,
+            pending_preferred_migration: false,
             state,
             side: connection_side,
             zero_rtt_enabled: false,
@@ -854,7 +869,10 @@ impl Connection {
             // Send an off-path PATH_RESPONSE. Prioritized over on-path data to ensure that path
             // validation can occur while the link is saturated.
             if space_id == SpaceId::Data && num_datagrams == 1 {
-                if let Some((token, remote)) = self.path_responses.pop_off_path(self.path.remote) {
+                if let Some((token, remote, local)) = self
+                    .path_responses
+                    .pop_off_path(self.path.remote, &self.path.local)
+                {
                     // `unwrap` guaranteed to succeed because `builder_storage` was populated just
                     // above.
                     let mut builder = builder_storage.take().unwrap();
@@ -878,7 +896,8 @@ impl Connection {
                         size: buf.len(),
                         ecn: None,
                         segment_size: None,
-                        src_ip: self.local_ip,
+                        src_ip: local.ip.or(self.local_ip),
+                        src_port: local.port,
                     });
                 }
             }
@@ -1012,7 +1031,8 @@ impl Connection {
                 1 => None,
                 _ => Some(segment_size),
             },
-            src_ip: self.local_ip,
+            src_ip: self.path.local.ip,
+            src_port: self.path.local.port,
         })
     }
 
@@ -1027,6 +1047,7 @@ impl Connection {
             .challenge
             .expect("previous path challenge pending without token");
         let destination = prev_path.remote;
+        let local = prev_path.local;
         debug_assert_eq!(
             self.highest_space,
             SpaceId::Data,
@@ -1070,7 +1091,8 @@ impl Connection {
             size: buf.len(),
             ecn: None,
             segment_size: None,
-            src_ip: self.local_ip,
+            src_ip: local.ip,
+            src_port: local.port,
         })
     }
 
@@ -1121,6 +1143,7 @@ impl Connection {
             Datagram(DatagramConnectionEvent {
                 now,
                 remote,
+                local,
                 ecn,
                 first_decode,
                 remaining,
@@ -1128,7 +1151,11 @@ impl Connection {
                 // If this packet could initiate a migration and we're a client or a server that
                 // forbids migration, drop the datagram. This could be relaxed to heuristically
                 // permit NAT-rebinding-like migration.
-                if remote != self.path.remote && !self.side.remote_may_migrate() {
+                if self.path.remote == remote && self.path.local.port.is_none() {
+                    // The first datagram on a path tells us which local socket it uses.
+                    self.path.local.port = local.port;
+                }
+                if !self.path.is_at(remote, &local) && !self.side.remote_may_migrate() {
                     trace!("discarding packet from unrecognized peer {}", remote);
                     return;
                 }
@@ -1139,7 +1166,7 @@ impl Connection {
                 self.stats.udp_rx.bytes += first_decode.len() as u64;
                 let data_len = first_decode.len();
 
-                self.handle_decode(now, remote, ecn, first_decode);
+                self.handle_decode(now, remote, local, ecn, first_decode);
                 // The current `path` might have changed inside `handle_decode`,
                 // since the packet could have triggered a migration. Make sure
                 // the data received is accounted for the most recent path by accessing
@@ -1148,7 +1175,7 @@ impl Connection {
 
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, ecn, data);
+                    self.handle_coalesced(now, remote, local, ecn, data);
                 }
 
                 self.config.qlog_sink.emit_recovery_metrics(
@@ -1222,6 +1249,7 @@ impl Connection {
                 }
                 Timer::PathValidation => {
                     debug!("path validation failed");
+                    self.path_validated_event(PathValidationResult::Failure);
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
                     }
@@ -1278,7 +1306,11 @@ impl Connection {
     pub fn close_transport(&mut self, now: Instant, error_code: TransportErrorCode, reason: Bytes) {
         self.close_inner(
             now,
-            Close::Connection(frame::ConnectionClose { error_code, frame_type: None, reason }),
+            Close::Connection(frame::ConnectionClose {
+                error_code,
+                frame_type: None,
+                reason,
+            }),
         )
     }
 
@@ -1403,6 +1435,14 @@ impl Connection {
     /// The latest socket address for this connection's peer
     pub fn remote_address(&self) -> SocketAddr {
         self.path.remote
+    }
+
+    /// The local port of the socket the connection's active path uses
+    ///
+    /// This is known only when [`Endpoint::handle_at`](crate::Endpoint::handle_at) was given the
+    /// local port of the datagrams it received, and `None` otherwise.
+    pub fn local_port(&self) -> Option<u16> {
+        self.path.local.port
     }
 
     /// The local IP address which was used when the peer established
@@ -2033,6 +2073,7 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         ecn: Option<EcnCodepoint>,
         packet_number: u64,
         packet: InitialPacket,
@@ -2060,9 +2101,9 @@ impl Connection {
             false,
         );
 
-        self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+        self.process_decrypted_packet(now, remote, local, Some(packet_number), packet.into())?;
         if let Some(data) = remaining {
-            self.handle_coalesced(now, remote, ecn, data);
+            self.handle_coalesced(now, remote, local, ecn, data);
         }
 
         self.config.qlog_sink.emit_recovery_metrics(
@@ -2250,6 +2291,7 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
     ) {
@@ -2264,7 +2306,7 @@ impl Connection {
             ) {
                 Ok((partial_decode, rest)) => {
                     remaining = rest;
-                    self.handle_decode(now, remote, ecn, partial_decode);
+                    self.handle_decode(now, remote, local, ecn, partial_decode);
                 }
                 Err(e) => {
                     trace!("malformed header: {}", e);
@@ -2278,6 +2320,7 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
@@ -2287,7 +2330,14 @@ impl Connection {
             self.zero_rtt_crypto.as_ref(),
             self.peer_params.stateless_reset_token,
         ) {
-            self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+            self.handle_packet(
+                now,
+                remote,
+                local,
+                ecn,
+                decoded.packet,
+                decoded.stateless_reset,
+            );
         }
     }
 
@@ -2295,6 +2345,7 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         ecn: Option<EcnCodepoint>,
         packet: Option<Packet>,
         stateless_reset: bool,
@@ -2310,7 +2361,7 @@ impl Connection {
             );
         }
 
-        if self.is_handshaking() && remote != self.path.remote {
+        if self.is_handshaking() && !self.path.is_at(remote, &local) {
             debug!("discarding packet with unexpected remote during handshake");
             return;
         }
@@ -2392,7 +2443,7 @@ impl Connection {
                         );
                     }
 
-                    self.process_decrypted_packet(now, remote, number, packet)
+                    self.process_decrypted_packet(now, remote, local, number, packet)
                 }
             }
         };
@@ -2440,7 +2491,7 @@ impl Connection {
 
         // Transmit CONNECTION_CLOSE if necessary
         if let State::Closed(_) = self.state {
-            self.close = remote == self.path.remote;
+            self.close = self.path.is_at(remote, &local);
         }
     }
 
@@ -2448,13 +2499,16 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         number: Option<u64>,
         packet: Packet,
     ) -> Result<(), ConnectionError> {
         let state = match self.state {
             State::Established => {
                 match packet.header.space() {
-                    SpaceId::Data => self.process_payload(now, remote, number.unwrap(), packet)?,
+                    SpaceId::Data => {
+                        self.process_payload(now, remote, local, number.unwrap(), packet)?
+                    }
                     _ if packet.header.has_frames() => self.process_early_payload(now, packet)?,
                     _ => {
                         trace!("discarding unexpected pre-handshake packet");
@@ -2680,7 +2734,7 @@ impl Connection {
                 ty: LongType::ZeroRtt,
                 ..
             } => {
-                self.process_payload(now, remote, number.unwrap(), packet)?;
+                self.process_payload(now, remote, local, number.unwrap(), packet)?;
                 Ok(())
             }
             Header::VersionNegotiate { .. } => {
@@ -2765,6 +2819,7 @@ impl Connection {
         &mut self,
         now: Instant,
         remote: SocketAddr,
+        local: LocalSocket,
         number: u64,
         packet: Packet,
     ) -> Result<(), TransportError> {
@@ -2838,8 +2893,8 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(token) => {
-                    self.path_responses.push(number, token, remote);
-                    if remote == self.path.remote {
+                    self.path_responses.push(number, token, remote, local);
+                    if self.path.is_at(remote, &local) {
                         // PATH_CHALLENGE on active path, possible off-path packet forwarding
                         // attack. Send a non-probing packet to recover the active path.
                         match self.peer_supports_ack_frequency() {
@@ -2849,8 +2904,9 @@ impl Connection {
                     }
                 }
                 Frame::PathResponse(token) => {
-                    if self.path.challenge == Some(token) && remote == self.path.remote {
+                    if self.path.challenge == Some(token) && self.path.is_at(remote, &local) {
                         trace!("new path validated");
+                        self.path_validated_event(PathValidationResult::Success);
                         self.timers.stop(Timer::PathValidation);
                         self.path.challenge = None;
                         self.path.validated = true;
@@ -3032,6 +3088,10 @@ impl Connection {
                     if self.spaces[SpaceId::Handshake].crypto.is_some() {
                         self.discard_space(now, SpaceId::Handshake);
                     }
+                    // RFC 9000 section 9.6.1: the handshake is confirmed, so the client may
+                    // move to the preferred address.
+                    self.pending_preferred_migration = self.config.use_preferred_address
+                        && self.peer_params.preferred_address.is_some();
                 }
             }
         }
@@ -3059,7 +3119,7 @@ impl Connection {
             self.close = true;
         }
 
-        if remote != self.path.remote
+        if !self.path.is_at(remote, &local)
             && !is_probing_packet
             && number == self.spaces[SpaceId::Data].rx_packet
         {
@@ -3070,22 +3130,46 @@ impl Connection {
                 server_config.migration,
                 "migration-initiating packets should have been dropped immediately"
             );
-            self.migrate(now, remote);
+            self.migrate(now, remote, local, false);
             // Break linkability, if possible
             self.update_rem_cid();
             self.spin = false;
         }
 
+        if mem::take(&mut self.pending_preferred_migration) {
+            if let Some(address) = self.preferred_address_for_path() {
+                debug!(%address, "migrating to the server's preferred address");
+                self.migrate(now, address, self.path.local, true);
+                // Use the connection ID that came with the preferred address, which is the
+                // first one the server supplied after the handshake's.
+                self.update_rem_cid();
+                self.spin = false;
+            }
+        }
+
         Ok(())
     }
 
-    fn migrate(&mut self, now: Instant, remote: SocketAddr) {
+    /// The server's preferred address of the IP version of the path in use, if it has one
+    fn preferred_address_for_path(&self) -> Option<SocketAddr> {
+        let preferred = self.peer_params.preferred_address.as_ref()?;
+        match self.path.remote {
+            SocketAddr::V4(_) => preferred.address_v4.map(SocketAddr::V4),
+            SocketAddr::V6(_) => preferred.address_v6.map(SocketAddr::V6),
+        }
+    }
+
+    fn migrate(&mut self, now: Instant, remote: SocketAddr, local: LocalSocket, preferred: bool) {
         trace!(%remote, "migration initiated");
         self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
         // Note that the congestion window will not grow until validation terminates. Helps mitigate
         // amplification attacks performed by spoofing source addresses.
-        let mut new_path = if remote.is_ipv4() && remote.ip() == self.path.remote.ip() {
+        // A new local socket is a new path, not a NAT rebinding of the old one.
+        let mut new_path = if remote.is_ipv4()
+            && remote.ip() == self.path.remote.ip()
+            && !self.path.local.differs(&local)
+        {
             PathData::from_previous(remote, &self.path, self.path_counter, now)
         } else {
             let peer_max_udp_payload_size =
@@ -3099,6 +3183,15 @@ impl Connection {
                 now,
                 &self.config,
             )
+        };
+        self.path_change = Some(PathChange {
+            remote: self.path.remote,
+            local_port: self.path.local.port,
+            preferred,
+        });
+        new_path.local = LocalSocket {
+            ip: local.ip.or(new_path.local.ip),
+            port: local.port.or(new_path.local.port),
         };
         new_path.challenge = Some(self.rng.random());
         new_path.challenge_pending = true;
@@ -3125,6 +3218,20 @@ impl Connection {
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+    }
+
+    fn path_validated_event(&mut self, result: PathValidationResult) {
+        let Some(change) = self.path_change.take() else {
+            return;
+        };
+        self.events.push_back(Event::PathValidation(PathValidation {
+            result,
+            remote: self.path.remote,
+            local_port: self.path.local.port,
+            previous_remote: change.remote,
+            previous_local_port: change.local_port,
+            preferred_address: change.preferred,
+        }));
     }
 
     /// Switch to a previously unused remote connection ID, if possible
@@ -3269,7 +3376,10 @@ impl Connection {
 
         // PATH_RESPONSE
         if buf.len() + 9 < max_size && space_id == SpaceId::Data {
-            if let Some(token) = self.path_responses.pop_on_path(self.path.remote) {
+            if let Some(token) = self
+                .path_responses
+                .pop_on_path(self.path.remote, &self.path.local)
+            {
                 sent.non_retransmits = true;
                 sent.requires_padding = true;
                 trace!("PATH_RESPONSE {:08x}", token);
@@ -4045,6 +4155,12 @@ mod state {
 /// Events of interest to the application
 #[derive(Debug)]
 pub enum Event {
+    /// A path to a new address was validated, or failed validation
+    ///
+    /// Emitted when a peer's address or the local socket of a datagram changes, and, for a
+    /// client with [`TransportConfig::use_preferred_address`], when it moves to the server's
+    /// preferred address.
+    PathValidation(PathValidation),
     /// The connection's handshake data is ready
     HandshakeDataReady,
     /// The connection was successfully established
@@ -4062,6 +4178,40 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+}
+
+/// How validating a new path ended
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum PathValidationResult {
+    /// The peer answered the PATH_CHALLENGE
+    Success,
+    /// The peer did not answer in time; the connection went back to the previous path
+    Failure,
+}
+
+/// The outcome of validating a new path, see [`Event::PathValidation`]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct PathValidation {
+    /// How validation ended
+    pub result: PathValidationResult,
+    /// The peer's address on the new path
+    pub remote: SocketAddr,
+    /// The local port of the new path, if the socket reports it
+    pub local_port: Option<u16>,
+    /// The peer's address on the path before
+    pub previous_remote: SocketAddr,
+    /// The local port of the path before, if the socket reported it
+    pub previous_local_port: Option<u16>,
+    /// A client moved to the server's preferred address (RFC 9000 section 9.6)
+    pub preferred_address: bool,
+}
+
+/// The path a migration left, remembered until the new one is validated
+#[derive(Debug, Copy, Clone)]
+struct PathChange {
+    remote: SocketAddr,
+    local_port: Option<u16>,
+    preferred: bool,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {

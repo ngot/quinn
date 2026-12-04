@@ -2,7 +2,10 @@ use std::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{
+    Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, connection::LocalSocket,
+    packet::PartialDecode,
+};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -21,6 +24,7 @@ pub(crate) enum ConnectionEventInner {
 pub(crate) struct DatagramConnectionEvent {
     pub(crate) now: Instant,
     pub(crate) remote: SocketAddr,
+    pub(crate) local: LocalSocket,
     pub(crate) ecn: Option<EcnCodepoint>,
     pub(crate) first_decode: PartialDecode,
     pub(crate) remaining: Option<BytesMut>,

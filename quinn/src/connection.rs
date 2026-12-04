@@ -1,5 +1,6 @@
 use std::{
     any::Any,
+    collections::VecDeque,
     fmt,
     future::Future,
     io,
@@ -377,6 +378,19 @@ impl Connection {
         }
     }
 
+    /// Wait for the next path of the connection to be validated, or to fail validation
+    ///
+    /// A path is validated when the peer's address or the local socket its datagrams use
+    /// changes, and when a client moves to the server's preferred address (see
+    /// [`TransportConfig::use_preferred_address`](crate::TransportConfig::use_preferred_address)).
+    /// Outcomes are queued until read, so none is missed.
+    pub fn next_path_validation(&self) -> NextPathValidation<'_> {
+        NextPathValidation {
+            conn: &self.0,
+            notify: self.0.shared.path_validated.notified(),
+        }
+    }
+
     /// Wait for the connection to be closed for any reason
     ///
     /// Despite the return type's name, closed connections are often not an error condition at the
@@ -620,7 +634,11 @@ impl Connection {
     ///
     /// Before the handshake has supplied them these are the protocol defaults.
     pub fn peer_transport_params(&self) -> proto::PeerTransportParameters {
-        self.0.state.lock("peer_transport_params").inner.peer_transport_params()
+        self.0
+            .state
+            .lock("peer_transport_params")
+            .inner
+            .peer_transport_params()
     }
 
     /// Peer addresses and connection IDs can change, but this value will remain
@@ -868,6 +886,36 @@ impl Future for ReadDatagram<'_> {
 }
 
 pin_project! {
+    /// Future produced by [`Connection::next_path_validation`]
+    pub struct NextPathValidation<'a> {
+        conn: &'a ConnectionRef,
+        #[pin]
+        notify: Notified<'a>,
+    }
+}
+
+impl Future for NextPathValidation<'_> {
+    type Output = Result<proto::PathValidation, ConnectionError>;
+    fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        let mut state = this.conn.state.lock("NextPathValidation::poll");
+        if let Some(x) = state.path_validations.pop_front() {
+            return Poll::Ready(Ok(x));
+        } else if let Some(ref e) = state.error {
+            return Poll::Ready(Err(e.clone()));
+        }
+        loop {
+            match this.notify.as_mut().poll(ctx) {
+                // `state` lock ensures we didn't race with readiness
+                Poll::Pending => return Poll::Pending,
+                // Spurious wakeup, get a new future
+                Poll::Ready(()) => this.notify.set(this.conn.shared.path_validated.notified()),
+            }
+        }
+    }
+}
+
+pin_project! {
     /// Future produced by [`Connection::send_datagram_wait`]
     pub struct SendDatagram<'a> {
         conn: &'a ConnectionRef,
@@ -947,6 +995,7 @@ impl ConnectionRef {
                 blocked_readers: FxHashMap::default(),
                 stopped: FxHashMap::default(),
                 error: None,
+                path_validations: VecDeque::new(),
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
@@ -1008,6 +1057,7 @@ pub(crate) struct Shared {
     /// Notified when the peer has initiated a new stream
     stream_incoming: [Notify; 2],
     datagram_received: Notify,
+    path_validated: Notify,
     datagrams_unblocked: Notify,
     closed: Notify,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
@@ -1030,6 +1080,8 @@ pub(crate) struct State {
     pub(crate) stopped: FxHashMap<StreamId, Arc<Notify>>,
     /// Always set to Some before the connection becomes drained
     pub(crate) error: Option<ConnectionError>,
+    /// Outcomes of path validations not yet read by the application
+    path_validations: VecDeque<proto::PathValidation>,
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
     runtime: Arc<dyn Runtime>,
@@ -1183,6 +1235,10 @@ impl State {
                 DatagramReceived => {
                     shared.datagram_received.notify_waiters();
                 }
+                PathValidation(validation) => {
+                    self.path_validations.push_back(validation);
+                    shared.path_validated.notify_waiters();
+                }
                 DatagramsUnblocked => {
                     shared.datagrams_unblocked.notify_waiters();
                 }
@@ -1263,6 +1319,7 @@ impl State {
         shared.stream_incoming[Dir::Uni as usize].notify_waiters();
         shared.stream_incoming[Dir::Bi as usize].notify_waiters();
         shared.datagram_received.notify_waiters();
+        shared.path_validated.notify_waiters();
         shared.datagrams_unblocked.notify_waiters();
         if let Some(x) = self.on_connected.take() {
             let _ = x.send(false);
@@ -1278,7 +1335,8 @@ impl State {
     }
 
     fn close_transport(&mut self, error_code: TransportErrorCode, reason: Bytes, shared: &Shared) {
-        self.inner.close_transport(self.runtime.now(), error_code, reason);
+        self.inner
+            .close_transport(self.runtime.now(), error_code, reason);
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }

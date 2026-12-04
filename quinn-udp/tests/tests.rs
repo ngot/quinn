@@ -27,6 +27,7 @@ fn basic() {
             contents: b"hello",
             segment_size: None,
             src_ip: None,
+            src_port: None,
         },
     );
 }
@@ -50,6 +51,7 @@ fn basic_src_ip() {
             contents: b"hello",
             segment_size: None,
             src_ip: Some(src_ip),
+            src_port: None,
         },
     );
 }
@@ -68,6 +70,7 @@ fn ecn_v6() {
                 contents: b"hello",
                 segment_size: None,
                 src_ip: None,
+                src_port: None,
             },
         );
     }
@@ -88,6 +91,7 @@ fn ecn_v4() {
                 contents: b"hello",
                 segment_size: None,
                 src_ip: None,
+                src_port: None,
             },
         );
     }
@@ -133,6 +137,7 @@ fn ecn_v6_dualstack() {
                     contents: b"hello",
                     segment_size: None,
                     src_ip: None,
+                    src_port: None,
                 },
             );
         }
@@ -173,6 +178,7 @@ fn ecn_v4_mapped_v6() {
                 contents: b"hello",
                 segment_size: None,
                 src_ip: None,
+                src_port: None,
             },
         );
     }
@@ -205,6 +211,7 @@ fn gso() {
             contents: &msg,
             segment_size: Some(SEGMENT_SIZE),
             src_ip: None,
+            src_port: None,
         },
     );
 }
@@ -278,6 +285,7 @@ fn socket_buffers() {
             contents: b"hello",
             segment_size: None,
             src_ip: None,
+            src_port: None,
         },
     );
 }

@@ -403,6 +403,7 @@ fn send(state: &UdpSocketState, io: SockRef<'_>, transmit: &Transmit<'_>) -> io:
                 contents: chunk,
                 segment_size: Some(chunk.len()),
                 src_ip: transmit.src_ip,
+                src_port: transmit.src_port,
             },
             &addr,
             &mut hdrs[i],
@@ -798,6 +799,7 @@ fn decode_recv(
         addr,
         ecn: EcnCodepoint::from_bits(ecn_bits),
         dst_ip,
+        dst_port: None,
     }
 }
 

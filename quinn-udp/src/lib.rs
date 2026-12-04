@@ -115,6 +115,12 @@ pub struct RecvMeta {
     /// Populated on platforms: Windows, Linux, Android (API level > 25),
     /// FreeBSD, OpenBSD, NetBSD, macOS, and iOS.
     pub dst_ip: Option<IpAddr>,
+    /// The local port of the socket that received this datagram
+    ///
+    /// The operating system does not report it, so a socket sets it only when it knows the
+    /// datagram was received on one of several local sockets that a single endpoint serves
+    /// (see [`Transmit::src_port`]). It is `None` otherwise.
+    pub dst_port: Option<u16>,
 }
 
 impl Default for RecvMeta {
@@ -126,6 +132,7 @@ impl Default for RecvMeta {
             stride: 0,
             ecn: None,
             dst_ip: None,
+            dst_port: None,
         }
     }
 }
@@ -144,6 +151,10 @@ pub struct Transmit<'a> {
     pub segment_size: Option<usize>,
     /// Optional source IP address for the datagram
     pub src_ip: Option<IpAddr>,
+    /// Optional local port of the socket the datagram should be sent from
+    ///
+    /// Only meaningful for a socket that serves several local sockets; a plain socket ignores it.
+    pub src_port: Option<u16>,
 }
 
 /// Log at most 1 IO error per minute

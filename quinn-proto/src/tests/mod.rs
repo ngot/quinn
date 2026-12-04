@@ -55,7 +55,7 @@ fn pending_incoming_survives_server_config_change() {
         let mut pair = Pair::default();
         let client_ch = pair.begin_connect(client_config());
         pair.drive_client();
-        let (received, ecn, data) = pair.server.inbound.pop_front().unwrap();
+        let (received, ecn, data, ..) = pair.server.inbound.pop_front().unwrap();
         let mut response = Vec::new();
         let Some(DatagramEvent::NewConnection(incoming)) = pair.server.handle(
             received,
@@ -1693,6 +1693,163 @@ fn migration() {
             - client_stats_after_connect.frame_tx.immediate_ack,
         1
     );
+}
+
+/// A datagram that arrives on another local port of the same endpoint is a new path, as one from
+/// another remote address is: the server validates it and sends from the port it arrived on.
+#[test]
+fn migration_to_a_new_local_port() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.local_port = Some(5000);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).local_port(), Some(5000));
+    pair.server.sent_src_ports.clear();
+
+    pair.server.local_port = Some(5001);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+
+    let server = pair.server_conn_mut(server_ch);
+    assert_eq!(server.local_port(), Some(5001));
+    assert_eq!(server.remote_address(), pair.client.addr);
+    // The old path is challenged from the port it used, everything else from the new one.
+    let sent = &pair.server.sent_src_ports;
+    assert!(sent.contains(&Some(5000)), "{sent:?}");
+    assert_eq!(sent.last(), Some(&Some(5001)), "{sent:?}");
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+/// Receiving on the same local port keeps the path: no migration, no challenge.
+#[test]
+fn no_migration_on_the_same_local_port() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.local_port = Some(5000);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    pair.server.sent_src_ports.clear();
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+
+    assert_eq!(pair.server_conn_mut(server_ch).local_port(), Some(5000));
+    assert!(pair.server.sent_src_ports.iter().all(|p| *p == Some(5000)));
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .path_challenge,
+        0
+    );
+}
+
+/// A client that asked to use the server's preferred address validates a path to it once the
+/// handshake is confirmed and continues the connection there, while the server sees its
+/// connection move to the other local socket.
+#[test]
+fn client_migrates_to_the_preferred_address() {
+    let _guard = subscribe();
+    let preferred: std::net::SocketAddrV6 = "[::1]:50000".parse().unwrap();
+    let mut server_config = server_config();
+    server_config.preferred_address_v6(Some(preferred));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    let original = pair.server.addr;
+    pair.server.local_port = Some(original.port());
+    pair.server.preferred_addr = Some(preferred.into());
+
+    let mut transport = TransportConfig::default();
+    transport.use_preferred_address(true);
+    let mut client_config = client_config();
+    client_config.transport = Arc::new(transport);
+    let (client_ch, server_ch) = pair.connect_with(client_config);
+    pair.drive();
+
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.remote_address(), SocketAddr::from(preferred));
+    assert_matches!(
+        client.poll(),
+        Some(Event::PathValidation(PathValidation {
+            result: PathValidationResult::Success,
+            preferred_address: true,
+            ..
+        }))
+    );
+    assert_eq!(
+        pair.server_conn_mut(server_ch).local_port(),
+        Some(preferred.port())
+    );
+    let client_addr = pair.client.addr;
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::PathValidation(validation)) if validation == PathValidation {
+            result: PathValidationResult::Success,
+            remote: client_addr,
+            local_port: Some(preferred.port()),
+            previous_remote: client_addr,
+            previous_local_port: Some(original.port()),
+            preferred_address: false,
+        }
+    );
+
+    // Data flows on the new path in both directions.
+    let s = pair.client_streams(client_ch).open(Dir::Bi).unwrap();
+    const MSG: &[u8] = b"hello over the preferred address";
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.drive();
+    let mut recv = pair.server_recv(server_ch, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, MSG);
+    let _ = chunks.finalize();
+}
+
+/// If nothing answers at the preferred address the client goes back to the original one.
+#[test]
+fn client_falls_back_when_the_preferred_address_is_unreachable() {
+    let _guard = subscribe();
+    let preferred: std::net::SocketAddrV6 = "[::1]:50000".parse().unwrap();
+    let mut server_config = server_config();
+    server_config.preferred_address_v6(Some(preferred));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    // No socket serves the preferred address: `preferred_addr` stays unset.
+    let mut transport = TransportConfig::default();
+    transport.use_preferred_address(true);
+    let mut client_config = client_config();
+    client_config.transport = Arc::new(transport);
+    let (client_ch, _) = pair.connect_with(client_config);
+    pair.drive();
+
+    let original = pair.server.addr;
+    assert_eq!(pair.client_conn_mut(client_ch).remote_address(), original);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::PathValidation(PathValidation {
+            result: PathValidationResult::Failure,
+            preferred_address: true,
+            ..
+        }))
+    );
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+/// Without the option the advertised address is ignored, as before.
+#[test]
+fn client_ignores_the_preferred_address_by_default() {
+    let _guard = subscribe();
+    let preferred: std::net::SocketAddrV6 = "[::1]:50000".parse().unwrap();
+    let mut server_config = server_config();
+    server_config.preferred_address_v6(Some(preferred));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+    pair.server.preferred_addr = Some(preferred.into());
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch).remote_address(),
+        pair.server.addr
+    );
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
 }
 
 fn test_flow_control(config: TransportConfig, window_size: usize) {
@@ -4189,7 +4346,7 @@ fn path_changes_unblock_oversized_datagrams() {
             pair.drive_client();
             // Process migration without transmitting, so sends cannot free the buffer first.
             let mut buf = Vec::new();
-            while let Some((received, ecn, packet)) = pair.server.inbound.pop_front() {
+            while let Some((received, ecn, packet, ..)) = pair.server.inbound.pop_front() {
                 let Some(DatagramEvent::ConnectionEvent(ch, event)) =
                     pair.server
                         .handle(received, pair.client.addr, None, ecn, packet, &mut buf)
