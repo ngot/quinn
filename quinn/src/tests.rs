@@ -833,6 +833,44 @@ async fn rebind_recv() {
 }
 
 #[tokio::test]
+async fn rebind_reports_path_validation() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint();
+    let client = factory.endpoint();
+    let server_addr = server.local_addr().unwrap();
+    let (client_conn, server_conn) = tokio::join!(
+        async {
+            client
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    let old = client.local_addr().unwrap();
+    client
+        .rebind(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap())
+        .unwrap();
+    let new = client.local_addr().unwrap();
+    assert_ne!(old, new);
+    // Give the server something to receive from the new address.
+    client_conn.send_datagram(Bytes::from_static(b"x")).unwrap();
+    let validation = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server_conn.next_path_validation(),
+    )
+    .await
+    .expect("no path validation")
+    .unwrap();
+    assert_eq!(validation.result, crate::PathValidationResult::Success);
+    assert_eq!(validation.remote, new);
+    assert_eq!(validation.previous_remote, old);
+    assert!(!validation.preferred_address);
+}
+
+#[tokio::test]
 async fn stream_id_flow_control() {
     let _guard = subscribe();
     let mut cfg = TransportConfig::default();
