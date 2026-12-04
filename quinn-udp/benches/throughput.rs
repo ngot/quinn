@@ -63,6 +63,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
             contents: &msg,
             segment_size: gso_enabled.then_some(SEGMENT_SIZE),
             src_ip: None,
+            src_port: None,
         };
         let gro_segments = if gro_enabled {
             recv_state.gro_segments()

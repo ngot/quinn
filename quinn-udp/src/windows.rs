@@ -268,6 +268,7 @@ impl UdpSocketState {
             addr: addr.unwrap(),
             ecn: EcnCodepoint::from_bits(ecn_bits as u8),
             dst_ip,
+            dst_port: None,
         };
         Ok(1)
     }
