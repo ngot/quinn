@@ -304,6 +304,16 @@ impl Default for Pair {
     }
 }
 
+/// A datagram to handle: when, ECN, contents, the address it came from if not the peer's usual
+/// one, and the local port it arrived on
+pub(super) type Inbound = (
+    Instant,
+    Option<EcnCodepoint>,
+    BytesMut,
+    Option<SocketAddr>,
+    Option<u16>,
+);
+
 pub(super) struct TestEndpoint {
     pub(super) endpoint: Endpoint,
     pub(super) addr: SocketAddr,
@@ -317,15 +327,8 @@ pub(super) struct TestEndpoint {
     timeout: Option<Instant>,
     pub(super) outbound: VecDeque<(Transmit, Bytes)>,
     delayed: VecDeque<(Transmit, Bytes)>,
-    /// Datagrams to handle: when, ECN, contents, the address they came from if it is not the
-    /// peer's usual one, and the local port they arrived on
-    pub(super) inbound: VecDeque<(
-        Instant,
-        Option<EcnCodepoint>,
-        BytesMut,
-        Option<SocketAddr>,
-        Option<u16>,
-    )>,
+    /// Datagrams to handle
+    pub(super) inbound: VecDeque<Inbound>,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
