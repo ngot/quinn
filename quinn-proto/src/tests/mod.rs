@@ -1771,6 +1771,9 @@ fn client_migrates_to_the_preferred_address() {
     // The move takes the connection ID that came with the address (sequence number 1), not a
     // later one the server issued in a NEW_CONNECTION_ID frame.
     assert_eq!(client.remote_cid_seq(), 1);
+    // The server had already issued later IDs, so taking the next one in the queue would have
+    // picked sequence 2 or more; the assertion above shows the move did not.
+    assert!(client.remote_cids_after_active() > 0);
     assert_eq!(Some(client.remote_cid()), client.preferred_address_cid());
     assert_matches!(
         client.poll(),

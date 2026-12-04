@@ -122,6 +122,14 @@ impl CidQueue {
         self.offset
     }
 
+    /// Number of CIDs held after the active one
+    #[cfg(test)]
+    pub(crate) fn queued_after_active(&self) -> usize {
+        (1..Self::LEN)
+            .filter(|i| self.buffer[(self.cursor + i) % Self::LEN].is_some())
+            .count()
+    }
+
     pub(crate) const LEN: usize = 5;
 }
 
