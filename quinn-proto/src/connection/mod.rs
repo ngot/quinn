@@ -1355,6 +1355,12 @@ impl Connection {
             debug!("ignoring forced key update in illegal state");
             return;
         }
+        if self.side.is_client() && self.spaces[SpaceId::Handshake].crypto.is_some() {
+            // RFC 9001 section 6.1: the client must not update keys before the handshake is
+            // confirmed, which the server's HANDSHAKE_DONE tells it.
+            debug!("ignoring forced key update before the handshake is confirmed");
+            return;
+        }
         if self.prev_crypto.is_some() {
             // We already just updated, or are currently updating, the keys. Concurrent key updates
             // are illegal.
