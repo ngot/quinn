@@ -144,24 +144,43 @@ apply_params!(make_struct);
 /// The peer's transport parameters, as a plain view for embedders.
 #[derive(Debug, Clone)]
 pub struct PeerTransportParameters {
+    /// Idle timeout the peer advertised, in milliseconds (0 means none).
     pub max_idle_timeout: VarInt,
+    /// Largest UDP payload the peer accepts.
     pub max_udp_payload_size: VarInt,
+    /// Connection-level flow control limit the peer granted.
     pub initial_max_data: VarInt,
+    /// Initial stream limit for bidirectional streams the peer opened.
     pub initial_max_stream_data_bidi_local: VarInt,
+    /// Initial stream limit for bidirectional streams we opened.
     pub initial_max_stream_data_bidi_remote: VarInt,
+    /// Initial stream limit for unidirectional streams.
     pub initial_max_stream_data_uni: VarInt,
+    /// Number of bidirectional streams the peer lets us open.
     pub initial_max_streams_bidi: VarInt,
+    /// Number of unidirectional streams the peer lets us open.
     pub initial_max_streams_uni: VarInt,
+    /// Exponent for the peer's ACK delay field.
     pub ack_delay_exponent: VarInt,
+    /// Longest the peer delays an ACK, in milliseconds.
     pub max_ack_delay: VarInt,
+    /// Number of connection IDs the peer keeps for us.
     pub active_connection_id_limit: VarInt,
+    /// Whether the peer refuses active connection migration.
     pub disable_active_migration: bool,
+    /// Largest DATAGRAM frame the peer accepts, if it supports them.
     pub max_datagram_frame_size: Option<VarInt>,
+    /// Connection ID the peer chose for its first packets.
     pub initial_src_cid: Option<Vec<u8>>,
+    /// Whether the peer allows the QUIC bit to be greased.
     pub grease_quic_bit: bool,
+    /// Smallest ACK delay the peer supports, if it advertised one.
     pub min_ack_delay: Option<VarInt>,
+    /// Destination connection ID of the client's first Initial packet.
     pub original_dst_cid: Option<Vec<u8>>,
+    /// Source connection ID of a Retry packet the server sent.
     pub retry_src_cid: Option<Vec<u8>>,
+    /// Stateless reset token for the peer's first connection ID.
     pub stateless_reset_token: Option<Vec<u8>>,
 }
 
