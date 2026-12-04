@@ -12,6 +12,39 @@ use crate::{
     connection::qlog::QlogSink,
 };
 
+/// Events after which a connection holds its transmissions until the application has seen them
+///
+/// See [`TransportConfig::hold_transmit_until_seen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldTransmit {
+    /// Hold after the handshake completes ([`Event::Connected`](crate::Event::Connected))
+    pub connected: bool,
+    /// Hold after a path validation outcome ([`Event::PathValidation`](crate::Event::PathValidation))
+    pub path_validation: bool,
+    /// Longest a hold lasts before the connection releases it by itself
+    ///
+    /// A hold that is never released would otherwise stall the connection until it times out.
+    /// Defaults to one second.
+    pub max_hold: Duration,
+}
+
+impl Default for HoldTransmit {
+    fn default() -> Self {
+        Self {
+            connected: false,
+            path_validation: false,
+            max_hold: Duration::from_secs(1),
+        }
+    }
+}
+
+impl HoldTransmit {
+    /// Whether any event is held
+    pub fn any(self) -> bool {
+        self.connected || self.path_validation
+    }
+}
+
 /// Parameters governing the core QUIC state machine
 ///
 /// Default values should be suitable for most internet applications. Applications protocols which
@@ -47,6 +80,7 @@ pub struct TransportConfig {
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
     pub(crate) use_preferred_address: bool,
+    pub(crate) hold_transmit: HoldTransmit,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
@@ -299,6 +333,22 @@ impl TransportConfig {
         self
     }
 
+    /// Stop transmitting after the connection produces certain events, until the application has
+    /// seen them
+    ///
+    /// An embedder whose callbacks must run before the connection's next packet leaves (for
+    /// example one that wants to close a connection from its handshake callback, so that the
+    /// closing packet replaces the handshake's last flight) lists the events here. When one is
+    /// produced, the `quinn` driver writes nothing more until the application calls
+    /// `Connection::release_transmit`. Timers keep running, and a hold ends by itself when the
+    /// connection closes, when its last handle is dropped, or when a timer expires while held.
+    ///
+    /// Defaults to holding nothing.
+    pub fn hold_transmit_until_seen(&mut self, value: HoldTransmit) -> &mut Self {
+        self.hold_transmit = value;
+        self
+    }
+
     /// Maximum number of incoming application datagram bytes to buffer, or None to disable
     /// incoming datagrams
     ///
@@ -409,6 +459,7 @@ impl Default for TransportConfig {
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
             use_preferred_address: false,
+            hold_transmit: HoldTransmit::default(),
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
@@ -446,6 +497,7 @@ impl fmt::Debug for TransportConfig {
             crypto_buffer_size,
             allow_spin,
             use_preferred_address,
+            hold_transmit: _,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
             #[cfg(test)]

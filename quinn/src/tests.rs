@@ -1228,3 +1228,148 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+/// A server accepting one connection in the background, and a client connection that holds its
+/// transmissions once its handshake completes
+async fn held_connection(
+    max_hold: Option<Duration>,
+) -> (
+    Endpoint,
+    crate::Connection,
+    tokio::task::JoinHandle<Result<crate::Connection, crate::ConnectionError>>,
+) {
+    let factory = EndpointFactory::new();
+    let mut transport = TransportConfig::default();
+    let mut hold = proto::HoldTransmit {
+        connected: true,
+        ..Default::default()
+    };
+    if let Some(max_hold) = max_hold {
+        hold.max_hold = max_hold;
+    }
+    transport.hold_transmit_until_seen(hold);
+    let server = factory.endpoint();
+    let client = factory.endpoint_with_config(transport);
+    let addr = server.local_addr().unwrap();
+    let accepting = tokio::spawn(async move {
+        let _server = &server;
+        server.accept().await.unwrap().await
+    });
+    let connection = client.connect(addr, "localhost").unwrap().await.unwrap();
+    (client, connection, accepting)
+}
+
+const SETTLE: Duration = Duration::from_millis(200);
+
+/// A held connection writes nothing, so the server cannot finish its handshake, and releasing
+/// flushes what was held.
+#[tokio::test]
+async fn held_transmit_writes_nothing_until_released() {
+    let _guard = subscribe();
+    let (_client, connection, mut accepting) = held_connection(None).await;
+    assert!(connection.is_transmit_held());
+    let early = timeout(SETTLE, &mut accepting).await;
+    assert!(early.is_err(), "{early:?}");
+    assert!(connection.is_transmit_held());
+
+    connection.release_transmit();
+    assert!(!connection.is_transmit_held());
+    timeout(Duration::from_secs(5), accepting)
+        .await
+        .expect("the server's handshake never finished")
+        .unwrap()
+        .unwrap();
+}
+
+/// Closing a held connection sends its CONNECTION_CLOSE in place of the handshake's last flight,
+/// as a transport error because the handshake is not confirmed.
+#[tokio::test]
+async fn close_while_held_sends_only_connection_close() {
+    let _guard = subscribe();
+    let (_client, connection, accepting) = held_connection(None).await;
+    assert!(connection.is_transmit_held());
+    connection.close(7u32.into(), b"bye");
+    assert!(!connection.is_transmit_held());
+    match timeout(Duration::from_secs(5), accepting)
+        .await
+        .expect("the server never saw the close")
+        .unwrap()
+    {
+        Err(crate::ConnectionError::ConnectionClosed(close)) => {
+            assert_eq!(
+                close.error_code,
+                proto::TransportErrorCode::APPLICATION_ERROR
+            );
+        }
+        Err(other) => panic!("unexpected error: {other:?}"),
+        Ok(_) => panic!("the handshake finished although the client closed first"),
+    }
+}
+
+/// Dropping the last handle of a held connection closes it instead of leaving it held.
+#[tokio::test]
+async fn drop_while_held_closes() {
+    let _guard = subscribe();
+    let (_client, connection, accepting) = held_connection(None).await;
+    drop(connection);
+    let result = timeout(Duration::from_secs(5), accepting)
+        .await
+        .expect("the server never saw the close")
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "the handshake finished although the client dropped first"
+    );
+}
+
+/// A hold nobody releases ends at its limit, so a missed release cannot stall the
+/// connection.
+#[tokio::test]
+async fn held_transmit_ends_at_its_limit() {
+    let _guard = subscribe();
+    let (_client, connection, accepting) = held_connection(Some(Duration::from_millis(100))).await;
+    timeout(Duration::from_secs(5), accepting)
+        .await
+        .expect("the hold never ended")
+        .unwrap()
+        .unwrap();
+    assert!(!connection.is_transmit_held());
+}
+
+/// A path validation event holds the connection that produced it until the application releases.
+#[tokio::test]
+async fn path_validation_holds_transmit() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let mut transport = TransportConfig::default();
+    transport.hold_transmit_until_seen(proto::HoldTransmit {
+        path_validation: true,
+        ..Default::default()
+    });
+    let server = factory.endpoint_with_config(transport);
+    let client = factory.endpoint();
+    let server_addr = server.local_addr().unwrap();
+    let (client_conn, server_conn) = tokio::join!(
+        async {
+            client
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap()
+        },
+        async { server.accept().await.unwrap().await.unwrap() },
+    );
+    assert!(!server_conn.is_transmit_held());
+    client
+        .rebind(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap())
+        .unwrap();
+    client_conn.send_datagram(Bytes::from_static(b"x")).unwrap();
+    let validation = timeout(Duration::from_secs(5), server_conn.next_path_validation())
+        .await
+        .expect("no path validation")
+        .unwrap();
+    assert_eq!(validation.result, crate::PathValidationResult::Success);
+    assert!(server_conn.is_transmit_held());
+    server_conn.release_transmit();
+    assert!(!server_conn.is_transmit_held());
+}
