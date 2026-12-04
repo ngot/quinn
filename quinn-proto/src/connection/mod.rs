@@ -151,6 +151,10 @@ pub struct Connection {
     /// Whether MTU detection is supported in this environment
     allow_mtud: bool,
     prev_path: Option<(ConnectionId, PathData)>,
+    /// Where the path being validated came from, for [`Event::PathValidation`]
+    path_change: Option<PathChange>,
+    /// A client received HANDSHAKE_DONE and is to move to the server's preferred address
+    pending_preferred_migration: bool,
     state: State,
     side: ConnectionSide,
     /// Whether or not 0-RTT was enabled during the handshake. Does not imply acceptance.
@@ -303,6 +307,8 @@ impl Connection {
             allow_mtud,
             local_ip,
             prev_path: None,
+            path_change: None,
+            pending_preferred_migration: false,
             state,
             side: connection_side,
             zero_rtt_enabled: false,
@@ -1243,6 +1249,7 @@ impl Connection {
                 }
                 Timer::PathValidation => {
                     debug!("path validation failed");
+                    self.path_validated_event(PathValidationResult::Failure);
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
                     }
@@ -2899,6 +2906,7 @@ impl Connection {
                 Frame::PathResponse(token) => {
                     if self.path.challenge == Some(token) && self.path.is_at(remote, &local) {
                         trace!("new path validated");
+                        self.path_validated_event(PathValidationResult::Success);
                         self.timers.stop(Timer::PathValidation);
                         self.path.challenge = None;
                         self.path.validated = true;
@@ -3080,6 +3088,10 @@ impl Connection {
                     if self.spaces[SpaceId::Handshake].crypto.is_some() {
                         self.discard_space(now, SpaceId::Handshake);
                     }
+                    // RFC 9000 section 9.6.1: the handshake is confirmed, so the client may
+                    // move to the preferred address.
+                    self.pending_preferred_migration = self.config.use_preferred_address
+                        && self.peer_params.preferred_address.is_some();
                 }
             }
         }
@@ -3118,16 +3130,36 @@ impl Connection {
                 server_config.migration,
                 "migration-initiating packets should have been dropped immediately"
             );
-            self.migrate(now, remote, local);
+            self.migrate(now, remote, local, false);
             // Break linkability, if possible
             self.update_rem_cid();
             self.spin = false;
         }
 
+        if mem::take(&mut self.pending_preferred_migration) {
+            if let Some(address) = self.preferred_address_for_path() {
+                debug!(%address, "migrating to the server's preferred address");
+                self.migrate(now, address, self.path.local, true);
+                // Use the connection ID that came with the preferred address, which is the
+                // first one the server supplied after the handshake's.
+                self.update_rem_cid();
+                self.spin = false;
+            }
+        }
+
         Ok(())
     }
 
-    fn migrate(&mut self, now: Instant, remote: SocketAddr, local: LocalSocket) {
+    /// The server's preferred address of the IP version of the path in use, if it has one
+    fn preferred_address_for_path(&self) -> Option<SocketAddr> {
+        let preferred = self.peer_params.preferred_address.as_ref()?;
+        match self.path.remote {
+            SocketAddr::V4(_) => preferred.address_v4.map(SocketAddr::V4),
+            SocketAddr::V6(_) => preferred.address_v6.map(SocketAddr::V6),
+        }
+    }
+
+    fn migrate(&mut self, now: Instant, remote: SocketAddr, local: LocalSocket, preferred: bool) {
         trace!(%remote, "migration initiated");
         self.path_counter = self.path_counter.wrapping_add(1);
         // Reset rtt/congestion state for new path unless it looks like a NAT rebinding.
@@ -3152,6 +3184,11 @@ impl Connection {
                 &self.config,
             )
         };
+        self.path_change = Some(PathChange {
+            remote: self.path.remote,
+            local_port: self.path.local.port,
+            preferred,
+        });
         new_path.local = LocalSocket {
             ip: local.ip.or(new_path.local.ip),
             port: local.port.or(new_path.local.port),
@@ -3181,6 +3218,20 @@ impl Connection {
     pub fn local_address_changed(&mut self) {
         self.update_rem_cid();
         self.ping();
+    }
+
+    fn path_validated_event(&mut self, result: PathValidationResult) {
+        let Some(change) = self.path_change.take() else {
+            return;
+        };
+        self.events.push_back(Event::PathValidation(PathValidation {
+            result,
+            remote: self.path.remote,
+            local_port: self.path.local.port,
+            previous_remote: change.remote,
+            previous_local_port: change.local_port,
+            preferred_address: change.preferred,
+        }));
     }
 
     /// Switch to a previously unused remote connection ID, if possible
@@ -4104,6 +4155,12 @@ mod state {
 /// Events of interest to the application
 #[derive(Debug)]
 pub enum Event {
+    /// A path to a new address was validated, or failed validation
+    ///
+    /// Emitted when a peer's address or the local socket of a datagram changes, and, for a
+    /// client with [`TransportConfig::use_preferred_address`], when it moves to the server's
+    /// preferred address.
+    PathValidation(PathValidation),
     /// The connection's handshake data is ready
     HandshakeDataReady,
     /// The connection was successfully established
@@ -4121,6 +4178,40 @@ pub enum Event {
     DatagramReceived,
     /// One or more application datagrams have been sent after blocking
     DatagramsUnblocked,
+}
+
+/// How validating a new path ended
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub enum PathValidationResult {
+    /// The peer answered the PATH_CHALLENGE
+    Success,
+    /// The peer did not answer in time; the connection went back to the previous path
+    Failure,
+}
+
+/// The outcome of validating a new path, see [`Event::PathValidation`]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub struct PathValidation {
+    /// How validation ended
+    pub result: PathValidationResult,
+    /// The peer's address on the new path
+    pub remote: SocketAddr,
+    /// The local port of the new path, if the socket reports it
+    pub local_port: Option<u16>,
+    /// The peer's address on the path before
+    pub previous_remote: SocketAddr,
+    /// The local port of the path before, if the socket reported it
+    pub previous_local_port: Option<u16>,
+    /// A client moved to the server's preferred address (RFC 9000 section 9.6)
+    pub preferred_address: bool,
+}
+
+/// The path a migration left, remembered until the new one is validated
+#[derive(Debug, Copy, Clone)]
+struct PathChange {
+    remote: SocketAddr,
+    local_port: Option<u16>,
+    preferred: bool,
 }
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {

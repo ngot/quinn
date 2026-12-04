@@ -46,6 +46,7 @@ pub struct TransportConfig {
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) crypto_buffer_size: usize,
     pub(crate) allow_spin: bool,
+    pub(crate) use_preferred_address: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
@@ -283,6 +284,21 @@ impl TransportConfig {
         self
     }
 
+    /// Whether a client moves to the server's preferred address
+    ///
+    /// When the server advertises a preferred address (RFC 9000 section 9.6) of the same IP
+    /// version as the path in use, a client with this set validates a path to it as soon as the
+    /// handshake is confirmed and continues the connection there, using the connection ID the
+    /// server supplied with it. [`Event::PathValidation`](crate::Event::PathValidation) reports
+    /// the outcome. If validation fails the connection returns to the original address.
+    ///
+    /// Defaults to `false`, in which case the advertised address is ignored. Has no effect on a
+    /// server.
+    pub fn use_preferred_address(&mut self, value: bool) -> &mut Self {
+        self.use_preferred_address = value;
+        self
+    }
+
     /// Maximum number of incoming application datagram bytes to buffer, or None to disable
     /// incoming datagrams
     ///
@@ -392,6 +408,7 @@ impl Default for TransportConfig {
             keep_alive_interval: None,
             crypto_buffer_size: 16 * 1024,
             allow_spin: true,
+            use_preferred_address: false,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
@@ -428,6 +445,7 @@ impl fmt::Debug for TransportConfig {
             keep_alive_interval,
             crypto_buffer_size,
             allow_spin,
+            use_preferred_address,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
             #[cfg(test)]
@@ -460,6 +478,7 @@ impl fmt::Debug for TransportConfig {
             .field("keep_alive_interval", keep_alive_interval)
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
+            .field("use_preferred_address", use_preferred_address)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug

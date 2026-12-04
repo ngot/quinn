@@ -155,12 +155,21 @@ impl Pair {
             if let Some(ref socket) = self.client.socket {
                 socket.send_to(&buffer, packet.destination).unwrap();
             }
-            if self.server.addr == packet.destination {
+            let local_port = if self.server.addr == packet.destination {
+                Some(self.server.local_port)
+            } else if Some(packet.destination) == self.server.preferred_addr {
+                Some(Some(packet.destination.port()))
+            } else {
+                None
+            };
+            if let Some(local_port) = local_port {
                 let ecn = set_congestion_experienced(packet.ecn, self.congestion_experienced);
                 self.server.inbound.push_back((
                     self.time + self.latency,
                     ecn,
                     buffer.as_ref().into(),
+                    None,
+                    local_port,
                 ));
             }
         }
@@ -181,10 +190,17 @@ impl Pair {
             }
             if self.client.addr == packet.destination {
                 let ecn = set_congestion_experienced(packet.ecn, self.congestion_experienced);
+                // A datagram sent from the preferred port comes from the preferred address.
+                let source = self
+                    .server
+                    .preferred_addr
+                    .filter(|preferred| Some(preferred.port()) == packet.src_port);
                 self.client.inbound.push_back((
                     self.time + self.latency,
                     ecn,
                     buffer.as_ref().into(),
+                    source,
+                    None,
                 ));
             }
         }
@@ -291,15 +307,25 @@ impl Default for Pair {
 pub(super) struct TestEndpoint {
     pub(super) endpoint: Endpoint,
     pub(super) addr: SocketAddr,
-    /// The local port reported for every datagram handled from now on
+    /// The local port reported for datagrams sent to `addr` from now on
     pub(super) local_port: Option<u16>,
+    /// A second address of this endpoint, served by another socket
+    pub(super) preferred_addr: Option<SocketAddr>,
     /// The `src_port` of every datagram sent so far
     pub(super) sent_src_ports: Vec<Option<u16>>,
     socket: Option<UdpSocket>,
     timeout: Option<Instant>,
     pub(super) outbound: VecDeque<(Transmit, Bytes)>,
     delayed: VecDeque<(Transmit, Bytes)>,
-    pub(super) inbound: VecDeque<(Instant, Option<EcnCodepoint>, BytesMut)>,
+    /// Datagrams to handle: when, ECN, contents, the address they came from if it is not the
+    /// peer's usual one, and the local port they arrived on
+    pub(super) inbound: VecDeque<(
+        Instant,
+        Option<EcnCodepoint>,
+        BytesMut,
+        Option<SocketAddr>,
+        Option<u16>,
+    )>,
     accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
@@ -340,6 +366,7 @@ impl TestEndpoint {
             endpoint,
             addr,
             local_port: None,
+            preferred_addr: None,
             sent_src_ports: Vec::new(),
             socket,
             timeout: None,
@@ -374,12 +401,12 @@ impl TestEndpoint {
         let mut buf = Vec::with_capacity(buffer_size);
 
         while self.inbound.front().is_some_and(|x| x.0 <= now) {
-            let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
+            let (recv_time, ecn, packet, source, local_port) = self.inbound.pop_front().unwrap();
             if let Some(event) = self.endpoint.handle_at(
                 recv_time,
-                remote,
+                source.unwrap_or(remote),
                 None,
-                self.local_port,
+                local_port,
                 ecn,
                 packet,
                 &mut buf,
