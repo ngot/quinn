@@ -318,6 +318,11 @@ pub struct Transmit {
     pub segment_size: Option<usize>,
     /// Optional source IP address for the datagram
     pub src_ip: Option<IpAddr>,
+    /// Optional local port of the socket the datagram should be sent from
+    ///
+    /// Set only when the datagram's path is tied to one of several local sockets, as after
+    /// [`Endpoint::handle_at`] reported a local port. Otherwise `None`.
+    pub src_port: Option<u16>,
 }
 
 //

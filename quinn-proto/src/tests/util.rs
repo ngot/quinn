@@ -291,6 +291,10 @@ impl Default for Pair {
 pub(super) struct TestEndpoint {
     pub(super) endpoint: Endpoint,
     pub(super) addr: SocketAddr,
+    /// The local port reported for every datagram handled from now on
+    pub(super) local_port: Option<u16>,
+    /// The `src_port` of every datagram sent so far
+    pub(super) sent_src_ports: Vec<Option<u16>>,
     socket: Option<UdpSocket>,
     timeout: Option<Instant>,
     pub(super) outbound: VecDeque<(Transmit, Bytes)>,
@@ -335,6 +339,8 @@ impl TestEndpoint {
         Self {
             endpoint,
             addr,
+            local_port: None,
+            sent_src_ports: Vec::new(),
             socket,
             timeout: None,
             outbound: VecDeque::new(),
@@ -369,10 +375,15 @@ impl TestEndpoint {
 
         while self.inbound.front().is_some_and(|x| x.0 <= now) {
             let (recv_time, ecn, packet) = self.inbound.pop_front().unwrap();
-            if let Some(event) = self
-                .endpoint
-                .handle(recv_time, remote, None, ecn, packet, &mut buf)
-            {
+            if let Some(event) = self.endpoint.handle_at(
+                recv_time,
+                remote,
+                None,
+                self.local_port,
+                ecn,
+                packet,
+                &mut buf,
+            ) {
                 match event {
                     DatagramEvent::NewConnection(incoming) => {
                         match (self.handle_incoming)(&incoming) {
@@ -430,6 +441,7 @@ impl TestEndpoint {
                     endpoint_events.push((*ch, event));
                 }
                 while let Some(transmit) = conn.poll_transmit(now, MAX_DATAGRAMS, &mut buf) {
+                    self.sent_src_ports.push(transmit.src_port);
                     let size = transmit.size;
                     self.outbound.extend(split_transmit(transmit, &buf[..size]));
                     buf.clear();
@@ -697,6 +709,7 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
                 ecn: transmit.ecn,
                 segment_size: None,
                 src_ip: transmit.src_ip,
+                src_port: transmit.src_port,
             },
             contents,
         ));

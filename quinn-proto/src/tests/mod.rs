@@ -1695,6 +1695,56 @@ fn migration() {
     );
 }
 
+/// A datagram that arrives on another local port of the same endpoint is a new path, as one from
+/// another remote address is: the server validates it and sends from the port it arrived on.
+#[test]
+fn migration_to_a_new_local_port() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.local_port = Some(5000);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).local_port(), Some(5000));
+    pair.server.sent_src_ports.clear();
+
+    pair.server.local_port = Some(5001);
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+
+    let server = pair.server_conn_mut(server_ch);
+    assert_eq!(server.local_port(), Some(5001));
+    assert_eq!(server.remote_address(), pair.client.addr);
+    // The old path is challenged from the port it used, everything else from the new one.
+    let sent = &pair.server.sent_src_ports;
+    assert!(sent.contains(&Some(5000)), "{sent:?}");
+    assert_eq!(sent.last(), Some(&Some(5001)), "{sent:?}");
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
+}
+
+/// Receiving on the same local port keeps the path: no migration, no challenge.
+#[test]
+fn no_migration_on_the_same_local_port() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.local_port = Some(5000);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    pair.server.sent_src_ports.clear();
+
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+
+    assert_eq!(pair.server_conn_mut(server_ch).local_port(), Some(5000));
+    assert!(pair.server.sent_src_ports.iter().all(|p| *p == Some(5000)));
+    assert_eq!(
+        pair.server_conn_mut(server_ch)
+            .stats()
+            .frame_tx
+            .path_challenge,
+        0
+    );
+}
+
 fn test_flow_control(config: TransportConfig, window_size: usize) {
     let _guard = subscribe();
     let mut pair = Pair::new(
