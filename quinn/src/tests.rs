@@ -1373,3 +1373,26 @@ async fn path_validation_holds_transmit() {
     server_conn.release_transmit();
     assert!(!server_conn.is_transmit_held());
 }
+
+/// A key update asked for while the handshake is unconfirmed is ignored, so a held connection
+/// that updates its keys at once still finishes the handshake once released.
+#[tokio::test]
+async fn key_update_before_confirmation_is_ignored() {
+    let _guard = subscribe();
+    let (_client, connection, accepting) = held_connection(None).await;
+    connection.force_key_update();
+    connection.release_transmit();
+    let server = timeout(Duration::from_secs(5), accepting)
+        .await
+        .expect("the server's handshake never finished")
+        .unwrap()
+        .unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    send.write_all(b"ping").await.unwrap();
+    send.finish().unwrap();
+    let (mut server_send, mut server_recv) = server.accept_bi().await.unwrap();
+    assert_eq!(server_recv.read_to_end(16).await.unwrap(), b"ping");
+    server_send.write_all(b"pong").await.unwrap();
+    server_send.finish().unwrap();
+    assert_eq!(recv.read_to_end(16).await.unwrap(), b"pong");
+}
