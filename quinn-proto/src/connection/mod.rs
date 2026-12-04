@@ -1452,6 +1452,13 @@ impl Connection {
         Some(preferred.connection_id)
     }
 
+    /// The events after which this connection is configured to hold its transmissions
+    ///
+    /// See [`TransportConfig::hold_transmit_until_seen`].
+    pub fn hold_transmit(&self) -> crate::HoldTransmit {
+        self.config.hold_transmit
+    }
+
     /// Look up whether we're the client or server of this Connection
     pub fn side(&self) -> Side {
         self.side.side()

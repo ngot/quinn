@@ -268,6 +268,11 @@ impl Future for ConnectionDriver {
             conn.terminate(e, &self.conn.shared);
             return Poll::Ready(Ok(()));
         }
+        if conn.inner.hold_transmit().any() {
+            // Events from the packets just processed must pause transmission before anything
+            // they caused is written.
+            conn.forward_app_events(&self.conn.shared);
+        }
         let mut keep_going = conn.drive_transmit(cx).inspect_err(|_| {
             // Transmit failed, so close the connection and clean state before returning the error.
             if !conn.inner.is_closed() {
@@ -376,6 +381,26 @@ impl Connection {
             conn: &self.0,
             notify: self.0.shared.datagram_received.notified(),
         }
+    }
+
+    /// Resume the transmissions a [`TransportConfig::hold_transmit_until_seen`] hold paused
+    ///
+    /// Call this once the application has handled the event that caused the hold. It does nothing
+    /// when nothing is held. Closing the connection, dropping the last handle and a timer expiring
+    /// while held also end a hold, so a missed call stalls the connection only briefly.
+    ///
+    /// [`TransportConfig::hold_transmit_until_seen`]: crate::TransportConfig::hold_transmit_until_seen
+    pub fn release_transmit(&self) {
+        self.0.state.lock("release_transmit").release_transmit();
+    }
+
+    /// Whether the connection is holding its transmissions (see [`Connection::release_transmit`])
+    pub fn is_transmit_held(&self) -> bool {
+        self.0
+            .state
+            .lock("is_transmit_held")
+            .transmit_held
+            .is_some()
     }
 
     /// Wait for the next path of the connection to be validated, or to fail validation
@@ -996,6 +1021,7 @@ impl ConnectionRef {
                 stopped: FxHashMap::default(),
                 error: None,
                 path_validations: VecDeque::new(),
+                transmit_held: None,
                 io_poller: socket.clone().create_io_poller(),
                 socket,
                 runtime,
@@ -1082,6 +1108,8 @@ pub(crate) struct State {
     pub(crate) error: Option<ConnectionError>,
     /// Outcomes of path validations not yet read by the application
     path_validations: VecDeque<proto::PathValidation>,
+    /// Whether `drive_transmit` is paused until the application calls `release_transmit`
+    transmit_held: Option<Instant>,
     socket: Arc<dyn AsyncUdpSocket>,
     io_poller: Pin<Box<dyn UdpPoller>>,
     runtime: Arc<dyn Runtime>,
@@ -1092,6 +1120,9 @@ pub(crate) struct State {
 
 impl State {
     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
+        if self.transmit_held.is_some() {
+            return Ok(false);
+        }
         let now = self.runtime.now();
         let mut transmits = 0;
 
@@ -1209,6 +1240,7 @@ impl State {
                     }
                 }
                 Connected => {
+                    self.hold_if(self.inner.hold_transmit().connected);
                     self.connected = true;
                     if let Some(x) = self.on_connected.take() {
                         // We don't care if the on-connected future was dropped
@@ -1236,6 +1268,7 @@ impl State {
                     shared.datagram_received.notify_waiters();
                 }
                 PathValidation(validation) => {
+                    self.hold_if(self.inner.hold_transmit().path_validation);
                     self.path_validations.push_back(validation);
                     shared.path_validated.notify_waiters();
                 }
@@ -1256,10 +1289,32 @@ impl State {
         }
     }
 
+    /// Pause transmission until `release_transmit`, unless the connection is already closing
+    fn hold_if(&mut self, hold: bool) {
+        if hold && self.error.is_none() {
+            let until = self.runtime.now() + self.inner.hold_transmit().max_hold;
+            self.transmit_held = Some(until);
+        }
+    }
+
+    /// Resume transmission after the application has seen the event that paused it
+    pub(crate) fn release_transmit(&mut self) {
+        if self.transmit_held.take().is_some() {
+            self.wake();
+        }
+    }
+
     fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.inner.poll_timeout() else {
+        let Some(proto_deadline) = self.inner.poll_timeout() else {
             self.timer_deadline = None;
-            return false;
+            if self.transmit_held.is_none() {
+                return false;
+            }
+            return self.drive_hold_timer(cx);
+        };
+        let deadline = match self.transmit_held {
+            Some(hold) => proto_deadline.min(hold),
+            None => proto_deadline,
         };
 
         // Use the clock rather than the async timer to detect expiry: Sleep::poll
@@ -1267,8 +1322,7 @@ impl State {
         // deadlines.
         let now = self.runtime.now();
         if now >= deadline {
-            self.inner.handle_timeout(now);
-            self.timer_deadline = None;
+            self.expire_timer(now);
             return true;
         }
 
@@ -1294,9 +1348,43 @@ impl State {
         }
 
         // The deadline elapsed in the window between the clock check and poll.
-        self.inner.handle_timeout(self.runtime.now());
-        self.timer_deadline = None;
+        self.expire_timer(self.runtime.now());
         true
+    }
+
+    /// Wait for a hold's deadline when the protocol itself has no timer pending
+    fn drive_hold_timer(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some(deadline) = self.transmit_held else {
+            return false;
+        };
+        let now = self.runtime.now();
+        if now >= deadline {
+            self.expire_timer(now);
+            return true;
+        }
+        match &mut self.timer {
+            Some(delay) if self.timer_deadline != Some(deadline) => delay.as_mut().reset(deadline),
+            None => self.timer = Some(self.runtime.new_timer(deadline)),
+            _ => {}
+        }
+        self.timer_deadline = Some(deadline);
+        if self.timer.as_mut().unwrap().as_mut().poll(cx).is_pending() {
+            return false;
+        }
+        self.expire_timer(self.runtime.now());
+        true
+    }
+
+    /// Handle an expired deadline: the hold's, the protocol's, or both
+    fn expire_timer(&mut self, now: Instant) {
+        if self.transmit_held.is_some_and(|hold| now >= hold) {
+            // The application never released the hold; waiting longer could only stall the
+            // connection until it times out.
+            tracing::warn!("transmit hold reached its limit; releasing");
+            self.transmit_held = None;
+        }
+        self.inner.handle_timeout(now);
+        self.timer_deadline = None;
     }
 
     /// Wake up a blocked `Driver` task to process I/O
@@ -1309,6 +1397,8 @@ impl State {
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
     fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
         self.error = Some(reason.clone());
+        // A closing connection must be free to send its CONNECTION_CLOSE.
+        self.transmit_held = None;
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
         }
