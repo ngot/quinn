@@ -1427,6 +1427,25 @@ impl Connection {
         (&self.peer_params).into()
     }
 
+    /// The sequence number of the remote connection ID in use
+    #[cfg(test)]
+    pub(crate) fn remote_cid_seq(&self) -> u64 {
+        self.rem_cids.active_seq()
+    }
+
+    /// The remote connection ID in use
+    #[cfg(test)]
+    pub(crate) fn remote_cid(&self) -> ConnectionId {
+        self.rem_cids.active()
+    }
+
+    /// The connection ID the peer advertised with its preferred address
+    #[cfg(test)]
+    pub(crate) fn preferred_address_cid(&self) -> Option<ConnectionId> {
+        let preferred = self.peer_params.preferred_address.as_ref()?;
+        Some(preferred.connection_id)
+    }
+
     /// Look up whether we're the client or server of this Connection
     pub fn side(&self) -> Side {
         self.side.side()

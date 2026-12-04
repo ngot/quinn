@@ -1768,6 +1768,10 @@ fn client_migrates_to_the_preferred_address() {
 
     let client = pair.client_conn_mut(client_ch);
     assert_eq!(client.remote_address(), SocketAddr::from(preferred));
+    // The move takes the connection ID that came with the address (sequence number 1), not a
+    // later one the server issued in a NEW_CONNECTION_ID frame.
+    assert_eq!(client.remote_cid_seq(), 1);
+    assert_eq!(Some(client.remote_cid()), client.preferred_address_cid());
     assert_matches!(
         client.poll(),
         Some(Event::PathValidation(PathValidation {
