@@ -1439,6 +1439,12 @@ impl Connection {
         self.rem_cids.active()
     }
 
+    /// How many remote connection IDs are held beyond the one in use
+    #[cfg(test)]
+    pub(crate) fn remote_cids_after_active(&self) -> usize {
+        self.rem_cids.queued_after_active()
+    }
+
     /// The connection ID the peer advertised with its preferred address
     #[cfg(test)]
     pub(crate) fn preferred_address_cid(&self) -> Option<ConnectionId> {
