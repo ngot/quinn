@@ -138,6 +138,10 @@ pub struct PathStats {
     pub rtt: Duration,
     /// Minimum RTT seen on this path, ignoring ack delay
     pub min_rtt: Duration,
+    /// The most recent RTT sample, taken when an ack for a previously unacked packet arrived
+    pub latest_rtt: Duration,
+    /// The RTT variance, computed as described in RFC 6298
+    pub rtt_var: Duration,
     /// Current congestion window of the connection
     pub cwnd: u64,
     /// Congestion events on the connection

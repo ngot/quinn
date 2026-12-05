@@ -4543,3 +4543,17 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[test]
+fn path_stats_report_latest_rtt_and_variance() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(20);
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    let path = pair.client_conn_mut(client_ch).stats().path;
+    assert!(path.min_rtt <= path.rtt, "{:?}", path);
+    assert!(path.min_rtt <= path.latest_rtt, "{:?}", path);
+    assert!(path.latest_rtt >= Duration::from_millis(40), "{:?}", path);
+    assert!(path.rtt_var > Duration::ZERO, "{:?}", path);
+}

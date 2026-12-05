@@ -351,6 +351,16 @@ impl RttEstimator {
         self.get().max(self.latest)
     }
 
+    /// The most recent RTT sample.
+    pub fn latest(&self) -> Duration {
+        self.latest
+    }
+
+    /// The RTT variance.
+    pub fn var(&self) -> Duration {
+        self.var
+    }
+
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
