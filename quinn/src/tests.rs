@@ -1396,3 +1396,229 @@ async fn key_update_before_confirmation_is_ignored() {
     server_send.finish().unwrap();
     assert_eq!(recv.read_to_end(16).await.unwrap(), b"pong");
 }
+
+/// A socket that counts what leaves and can drop the server's 1-RTT packets
+#[derive(Debug)]
+struct CountingSocket {
+    inner: Arc<dyn crate::AsyncUdpSocket>,
+    sent: Arc<AtomicUsize>,
+    mute_short_headers: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::AsyncUdpSocket for CountingSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn crate::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &crate::udp::Transmit) -> io::Result<()> {
+        let short = transmit.contents.first().is_some_and(|b| b & 0x80 == 0);
+        if short && self.mute_short_headers.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [crate::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+struct Counted {
+    endpoint: Endpoint,
+    sent: Arc<AtomicUsize>,
+    mute: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl EndpointFactory {
+    fn counted(&self, transport_config: TransportConfig) -> Counted {
+        let key = PrivateKeyDer::Pkcs8(self.cert.signing_key.serialize_der().into());
+        let transport_config = Arc::new(transport_config);
+        let mut server_config =
+            crate::ServerConfig::with_single_cert(vec![self.cert.cert.der().clone()], key).unwrap();
+        server_config.transport_config(transport_config.clone());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert.cert.der().clone()).unwrap();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let mute = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let inner = TokioRuntime.wrap_udp_socket_for_test(
+            UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        );
+        let socket = Arc::new(CountingSocket {
+            inner,
+            sent: sent.clone(),
+            mute_short_headers: mute.clone(),
+        });
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            self.endpoint_config.clone(),
+            Some(server_config),
+            socket,
+            Arc::new(TokioRuntime),
+        )
+        .unwrap();
+        let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        client_config.transport_config(transport_config);
+        endpoint.set_default_client_config(client_config);
+        Counted {
+            endpoint,
+            sent,
+            mute,
+        }
+    }
+}
+
+trait WrapForTest {
+    fn wrap_udp_socket_for_test(&self, socket: UdpSocket) -> Arc<dyn crate::AsyncUdpSocket>;
+}
+
+impl WrapForTest for TokioRuntime {
+    fn wrap_udp_socket_for_test(&self, socket: UdpSocket) -> Arc<dyn crate::AsyncUdpSocket> {
+        use crate::Runtime as _;
+        self.wrap_udp_socket(socket).unwrap()
+    }
+}
+
+/// The counted client and server, a connection from one to the other, and the server's side
+async fn counted_pair(
+    mute_server_short_headers: bool,
+    client_transport: TransportConfig,
+) -> (Counted, Counted, crate::Connection, crate::Connection) {
+    let factory = EndpointFactory::new();
+    let server = factory.counted(TransportConfig::default());
+    server
+        .mute
+        .store(mute_server_short_headers, Ordering::SeqCst);
+    let client = factory.counted(client_transport);
+    let addr = server.endpoint.local_addr().unwrap();
+    let accepting = {
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { endpoint.accept().await.unwrap().await.unwrap() })
+    };
+    let connection = client
+        .endpoint
+        .connect(addr, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    let served = accepting.await.unwrap();
+    (client, server, connection, served)
+}
+
+/// Nothing leaves after `abandon`, the driver ends and the endpoint no longer has the
+/// connection.
+async fn assert_abandon_is_silent(owner: &Counted, connection: crate::Connection) {
+    tokio::time::sleep(SETTLE).await;
+    let before = owner.sent.load(Ordering::SeqCst);
+    connection.abandon();
+    assert!(matches!(
+        connection.close_reason(),
+        Some(crate::ConnectionError::LocallyClosed)
+    ));
+    drop(connection);
+    timeout(Duration::from_secs(5), owner.endpoint.wait_idle())
+        .await
+        .expect("the endpoint still had the connection");
+    tokio::time::sleep(SETTLE).await;
+    assert_eq!(owner.sent.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
+async fn abandon_while_held_sends_nothing() {
+    let _guard = subscribe();
+    let (client, connection, mut accepting) = {
+        let factory = EndpointFactory::new();
+        let mut transport = TransportConfig::default();
+        transport.hold_transmit_until_seen(proto::HoldTransmit {
+            connected: true,
+            ..Default::default()
+        });
+        let server = factory.counted(TransportConfig::default());
+        let client = factory.counted(transport);
+        let addr = server.endpoint.local_addr().unwrap();
+        let accepting = tokio::spawn(async move {
+            let _server = &server;
+            server.endpoint.accept().await.unwrap().await
+        });
+        let connection = client
+            .endpoint
+            .connect(addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        (client, connection, accepting)
+    };
+    assert!(connection.is_transmit_held());
+    assert_abandon_is_silent(&client, connection).await;
+    // The server never completes the handshake and never sees a close.
+    assert!(timeout(SETTLE, &mut accepting).await.is_err());
+}
+
+#[tokio::test]
+async fn abandon_unconfirmed_client_sends_nothing() {
+    let _guard = subscribe();
+    // The server's HANDSHAKE_DONE never arrives, so the client's handshake is complete but not
+    // confirmed.
+    let (client, server, connection, _served) =
+        counted_pair(true, TransportConfig::default()).await;
+    assert_abandon_is_silent(&client, connection).await;
+    drop(server);
+}
+
+#[tokio::test]
+async fn abandon_confirmed_client_sends_nothing() {
+    let _guard = subscribe();
+    let (client, _server, connection, _served) =
+        counted_pair(false, TransportConfig::default()).await;
+    assert_abandon_is_silent(&client, connection).await;
+}
+
+#[tokio::test]
+async fn abandon_server_connection_sends_nothing() {
+    let _guard = subscribe();
+    let (_client, server, _connection, served) =
+        counted_pair(false, TransportConfig::default()).await;
+    assert_abandon_is_silent(&server, served).await;
+}
+
+/// The peer of an abandoned connection hears nothing until it next sends, and then gets the
+/// endpoint's answer for an unknown connection.
+#[tokio::test]
+async fn abandoned_connection_answers_a_late_packet_with_a_stateless_reset() {
+    let _guard = subscribe();
+    let (client, _server, connection, served) =
+        counted_pair(false, TransportConfig::default()).await;
+    tokio::time::sleep(SETTLE).await;
+    connection.abandon();
+    drop(connection);
+    assert!(timeout(SETTLE, served.closed()).await.is_err());
+    let (mut send, _recv) = served.open_bi().await.unwrap();
+    send.write_all(b"late").await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), served.closed())
+            .await
+            .expect("the peer never learned the connection is gone"),
+        crate::ConnectionError::Reset
+    ));
+    drop(client);
+}

@@ -1314,6 +1314,19 @@ impl Connection {
         )
     }
 
+    /// End the connection at once without sending anything
+    ///
+    /// No CONNECTION_CLOSE is sent, queued packets are discarded and all timers stop. The
+    /// connection becomes drained immediately, so the endpoint is told it is gone and answers a
+    /// later packet for it as it answers one for any unknown connection. The peer learns of it
+    /// only through its own idle timeout or such an answer. Does nothing on a connection that is
+    /// already drained.
+    pub fn abandon(&mut self) {
+        if !self.state.is_drained() {
+            self.kill(ConnectionError::LocallyClosed);
+        }
+    }
+
     fn close_inner(&mut self, now: Instant, reason: Close) {
         let was_closed = self.state.is_closed();
         if !was_closed {
