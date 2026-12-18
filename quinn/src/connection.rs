@@ -495,6 +495,18 @@ impl Connection {
         conn.close_transport(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
     }
 
+    /// End the connection at once without sending anything
+    ///
+    /// Unlike [`close`](Self::close), no CONNECTION_CLOSE is sent, now or when the last handle
+    /// is dropped, and packets still queued are discarded. The connection driver and its timers
+    /// end, and the endpoint is told the connection is gone, so a later packet for it gets the
+    /// endpoint's answer for an unknown connection. The peer sees nothing until its own idle
+    /// timeout. Pending and later operations fail with [`ConnectionError::LocallyClosed`].
+    pub fn abandon(&self) {
+        let conn = &mut *self.0.state.lock("abandon");
+        conn.abandon(&self.0.shared);
+    }
+
     /// Transmit `data` as an unreliable, unordered application datagram
     ///
     /// Application datagrams are a low-level primitive. They may be lost or delivered out of order,
@@ -1427,6 +1439,12 @@ impl State {
     fn close_transport(&mut self, error_code: TransportErrorCode, reason: Bytes, shared: &Shared) {
         self.inner
             .close_transport(self.runtime.now(), error_code, reason);
+        self.terminate(ConnectionError::LocallyClosed, shared);
+        self.wake();
+    }
+
+    fn abandon(&mut self, shared: &Shared) {
+        self.inner.abandon();
         self.terminate(ConnectionError::LocallyClosed, shared);
         self.wake();
     }

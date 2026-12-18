@@ -81,6 +81,7 @@ pub struct TransportConfig {
     pub(crate) allow_spin: bool,
     pub(crate) use_preferred_address: bool,
     pub(crate) hold_transmit: HoldTransmit,
+    pub(crate) keep_initial_remote_cid: bool,
     pub(crate) datagram_receive_buffer_size: Option<usize>,
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
@@ -333,6 +334,21 @@ impl TransportConfig {
         self
     }
 
+    /// Whether a server stays on the connection ID the client started with
+    ///
+    /// The client's first connection ID (sequence number 0) has no stateless reset token. By
+    /// default a server moves to the client's next connection ID as soon as it is issued, so the
+    /// token it carries lets the server recognise a stateless reset from a client that lost its
+    /// state. With this set the server keeps sending to the first connection ID until the path
+    /// migrates or the client retires it, and notices a client that lost its state only by the
+    /// idle timeout, as a server that does not rotate early does.
+    ///
+    /// Defaults to `false`. Has no effect on a client.
+    pub fn keep_initial_remote_cid(&mut self, value: bool) -> &mut Self {
+        self.keep_initial_remote_cid = value;
+        self
+    }
+
     /// Stop transmitting after the connection produces certain events, until the application has
     /// seen them
     ///
@@ -460,6 +476,7 @@ impl Default for TransportConfig {
             allow_spin: true,
             use_preferred_address: false,
             hold_transmit: HoldTransmit::default(),
+            keep_initial_remote_cid: false,
             datagram_receive_buffer_size: Some(STREAM_RWND as usize),
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
@@ -498,6 +515,7 @@ impl fmt::Debug for TransportConfig {
             allow_spin,
             use_preferred_address,
             hold_transmit: _,
+            keep_initial_remote_cid,
             datagram_receive_buffer_size,
             datagram_send_buffer_size,
             #[cfg(test)]
@@ -531,6 +549,7 @@ impl fmt::Debug for TransportConfig {
             .field("crypto_buffer_size", crypto_buffer_size)
             .field("allow_spin", allow_spin)
             .field("use_preferred_address", use_preferred_address)
+            .field("keep_initial_remote_cid", keep_initial_remote_cid)
             .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
             .field("datagram_send_buffer_size", datagram_send_buffer_size)
             // congestion_controller_factory not debug
