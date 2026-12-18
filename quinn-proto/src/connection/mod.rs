@@ -3076,7 +3076,10 @@ impl Connection {
                         }
                     };
 
-                    if self.side.is_server() && self.rem_cids.active_seq() == 0 {
+                    if self.side.is_server()
+                        && !self.config.keep_initial_remote_cid
+                        && self.rem_cids.active_seq() == 0
+                    {
                         // We're a server still using the initial remote CID for the client, so
                         // let's switch immediately to enable clientside stateless resets.
                         self.update_rem_cid();

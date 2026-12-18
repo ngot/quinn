@@ -4564,3 +4564,128 @@ fn path_stats_report_latest_rtt_and_variance() {
     assert!(path.latest_rtt >= Duration::from_millis(40), "{:?}", path);
     assert!(path.rtt_var > Duration::ZERO, "{:?}", path);
 }
+
+fn keep_initial_remote_cid_config() -> ServerConfig {
+    let mut transport = TransportConfig::default();
+    transport.keep_initial_remote_cid(true);
+    let mut config = server_config();
+    config.transport = Arc::new(transport);
+    config
+}
+
+/// By default a server leaves the client's first connection ID, which has no reset token, as soon
+/// as the next one arrives.
+#[test]
+fn server_leaves_the_initial_remote_cid_by_default() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 1);
+}
+
+/// With `keep_initial_remote_cid` the server stays on the first connection ID.
+#[test]
+fn server_keeps_the_initial_remote_cid() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(Default::default(), keep_initial_remote_cid_config());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
+    assert!(!pair.client_conn_mut(client_ch).is_closed());
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+}
+
+/// The server still switches when the client migrates.
+#[test]
+fn migration_switches_a_server_that_keeps_the_initial_remote_cid() {
+    let _guard = subscribe();
+    let mut pair = Pair::new(Default::default(), keep_initial_remote_cid_config());
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 0);
+    pair.client.addr = SocketAddr::new(
+        Ipv4Addr::new(127, 0, 0, 1).into(),
+        CLIENT_PORTS.lock().unwrap().next().unwrap(),
+    );
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+    assert_eq!(
+        pair.server_conn_mut(server_ch).remote_address(),
+        pair.client.addr
+    );
+    assert_eq!(pair.server_conn_mut(server_ch).active_rem_cid_seq(), 1);
+}
+
+fn reset_pair(server: ServerConfig) -> (Pair, ConnectionHandle, ConnectionHandle) {
+    let mut key_material = vec![0; 64];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut key_material);
+    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
+    let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
+    endpoint_config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(0)));
+    let endpoint_config = Arc::new(endpoint_config);
+    let mut pair = Pair::new(endpoint_config.clone(), server);
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+    // The client lost its state: its endpoint is replaced.
+    pair.client.endpoint =
+        Endpoint::new(endpoint_config, Some(Arc::new(server_config())), true, None);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    (pair, client_ch, server_ch)
+}
+
+/// A server on the client's second connection ID has its reset token, so it recognises a
+/// stateless reset from a client that lost its state.
+#[test]
+fn server_recognises_a_client_reset_by_default() {
+    let _guard = subscribe();
+    let (mut pair, _, server_ch) = reset_pair(server_config());
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::Reset
+        })
+    );
+}
+
+/// A server that keeps the first connection ID, which has no reset token, does not: it learns of
+/// the lost state by its idle timeout.
+#[test]
+fn server_keeping_the_initial_remote_cid_ignores_a_client_reset() {
+    let _guard = subscribe();
+    let (mut pair, _, server_ch) = reset_pair(keep_initial_remote_cid_config());
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    assert!(!pair.server_conn_mut(server_ch).is_closed());
+}
+
+/// The client still recognises the stateless reset of a server that keeps the initial remote CID.
+#[test]
+fn client_recognises_a_server_reset_with_keep_initial_remote_cid() {
+    let _guard = subscribe();
+    let mut key_material = vec![0; 64];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut key_material);
+    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
+    let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
+    endpoint_config.cid_generator(move || Box::new(HashedConnectionIdGenerator::from_key(0)));
+    let endpoint_config = Arc::new(endpoint_config);
+    let mut pair = Pair::new(endpoint_config.clone(), keep_initial_remote_cid_config());
+    let (client_ch, _) = pair.connect();
+    pair.drive();
+    pair.server.endpoint = Endpoint::new(
+        endpoint_config,
+        Some(Arc::new(keep_initial_remote_cid_config())),
+        true,
+        None,
+    );
+    pair.client.connections.get_mut(&client_ch).unwrap().ping();
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::Reset
+        })
+    );
+}
