@@ -380,7 +380,7 @@ impl Connection {
             version,
         };
         if path_validated {
-            this.on_path_validated();
+            this.path.validated = true;
         }
         if side.is_client() {
             // Kick off the connection
@@ -2682,7 +2682,7 @@ impl Connection {
                     );
                     return Ok(());
                 }
-                self.on_path_validated();
+                self.path.validated = true;
 
                 self.process_early_payload(now, packet)?;
                 if self.state.is_closed() {
@@ -2735,6 +2735,7 @@ impl Connection {
                 } else {
                     // Server-only
                     self.spaces[SpaceId::Data].pending.handshake_done = true;
+                    self.queue_new_tokens();
                     self.discard_space(now, SpaceId::Handshake);
                 }
 
@@ -3971,9 +3972,11 @@ impl Connection {
         key.map_or(16, |x| x.tag_len())
     }
 
-    /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
-    fn on_path_validated(&mut self) {
-        self.path.validated = true;
+    /// Enqueue the NEW_TOKEN frames a server owes once its handshake is complete
+    ///
+    /// Not before: a client that had a Retry is validated from the first packet, and one that got a
+    /// token in the server's first flight may close before the server has its Finished.
+    fn queue_new_tokens(&mut self) {
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
         };

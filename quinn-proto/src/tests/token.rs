@@ -257,6 +257,37 @@ fn retry_then_use_token() {
 }
 
 #[test]
+fn retry_sends_each_new_token_once() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    server_config.validation_token.sent(1);
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let (client_ch, _server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.new_token, 1);
+}
+
+#[test]
+fn retry_sends_new_token_after_the_handshake() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let client_ch = pair.begin_connect(client_config());
+    // Stop between the client's and the server's turn, before the server sees its Finished
+    for _ in 0..10 {
+        pair.drive_client();
+        if pair.client_conn_mut(client_ch).stats().frame_rx.new_token > 0 {
+            break;
+        }
+        pair.drive_server();
+    }
+    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.new_token, 2);
+    let server_ch = pair.server.assert_accept();
+    assert!(!pair.server_conn_mut(server_ch).is_handshaking());
+}
+
+#[test]
 fn use_token_then_retry() {
     let _guard = subscribe();
     let mut pair = Pair::default();
