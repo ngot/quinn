@@ -1255,8 +1255,10 @@ impl State {
                     self.hold_if(self.inner.hold_transmit().connected);
                     self.connected = true;
                     if let Some(x) = self.on_connected.take() {
-                        // We don't care if the on-connected future was dropped
-                        let _ = x.send(self.inner.accepted_0rtt());
+                        // We don't care if the on-connected future was dropped.
+                        // A server always sends true, as `into_0rtt` documents: it tells a
+                        // completed handshake from a connection lost before it.
+                        let _ = x.send(self.inner.side().is_server() || self.inner.accepted_0rtt());
                     }
                     if self.inner.side().is_client() && !self.inner.accepted_0rtt() {
                         // Wake up rejected 0-RTT streams so they can fail immediately with

@@ -397,6 +397,22 @@ fn wait_idle_returns_when_the_driver_is_dropped() {
 }
 
 #[tokio::test]
+async fn server_learns_of_a_handshake_completed_before_the_close() {
+    let _guard = subscribe();
+    let endpoint = endpoint();
+    let address = endpoint.local_addr().unwrap();
+    let client = endpoint.connect(address, "localhost").unwrap();
+    let server = async {
+        let incoming = endpoint.accept().await.unwrap().accept().unwrap();
+        incoming.into_0rtt().unwrap_or_else(|_| unreachable!())
+    };
+    let (client, (connection, completed)) = tokio::join!(client, server);
+    client.unwrap().close(0u32.into(), b"");
+    connection.closed().await;
+    assert!(completed.await);
+}
+
+#[tokio::test]
 async fn zero_rtt() {
     let _guard = subscribe();
     let endpoint = endpoint();
