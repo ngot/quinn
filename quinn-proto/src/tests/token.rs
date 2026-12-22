@@ -257,6 +257,18 @@ fn retry_then_use_token() {
 }
 
 #[test]
+fn retry_sends_each_new_token_once() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    server_config.validation_token.sent(1);
+    let mut pair = Pair::new(Default::default(), server_config);
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let (client_ch, _server_ch) = pair.connect();
+    pair.drive();
+    assert_eq!(pair.client_conn_mut(client_ch).stats().frame_rx.new_token, 1);
+}
+
+#[test]
 fn use_token_then_retry() {
     let _guard = subscribe();
     let mut pair = Pair::default();

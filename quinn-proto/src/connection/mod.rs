@@ -3973,6 +3973,11 @@ impl Connection {
 
     /// Mark the path as validated, and enqueue NEW_TOKEN frames to be sent as appropriate
     fn on_path_validated(&mut self) {
+        // Called again for each Handshake packet, and after a Retry at construction too: the
+        // tokens are owed once per validated path.
+        if self.path.validated {
+            return;
+        }
         self.path.validated = true;
         let ConnectionSide::Server { server_config } = &self.side else {
             return;
