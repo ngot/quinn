@@ -1745,6 +1745,32 @@ fn no_migration_on_the_same_local_port() {
     );
 }
 
+/// The server resends HANDSHAKE_DONE while its acknowledgement is lost on the way to an
+/// unreachable preferred address: the client moves there once, not on every copy.
+#[test]
+fn client_migrates_once_when_handshake_done_is_resent() {
+    let _guard = subscribe();
+    let preferred: std::net::SocketAddrV6 = "[::1]:50000".parse().unwrap();
+    let mut server_config = server_config();
+    server_config.preferred_address_v6(Some(preferred));
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+
+    let mut transport = TransportConfig::default();
+    transport.use_preferred_address(true);
+    let mut client_config = client_config();
+    client_config.transport = Arc::new(transport);
+    let (client_ch, _) = pair.connect_with(client_config);
+    pair.drive();
+
+    let original = pair.server.addr;
+    let client = pair.client_conn_mut(client_ch);
+    assert_eq!(client.remote_address(), original);
+    let validations = std::iter::from_fn(|| client.poll())
+        .filter(|event| matches!(event, Event::PathValidation(_)))
+        .count();
+    assert_eq!(validations, 1);
+}
+
 /// A client that asked to use the server's preferred address validates a path to it once the
 /// handshake is confirmed and continues the connection there, while the server sees its
 /// connection move to the other local socket.

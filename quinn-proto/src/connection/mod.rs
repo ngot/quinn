@@ -3144,11 +3144,12 @@ impl Connection {
                     }
                     if self.spaces[SpaceId::Handshake].crypto.is_some() {
                         self.discard_space(now, SpaceId::Handshake);
+                        // RFC 9000 section 9.6.1: the handshake is confirmed, so the client may
+                        // move to the preferred address. Only now: the server resends this frame
+                        // until it is acknowledged.
+                        self.pending_preferred_migration = self.config.use_preferred_address
+                            && self.peer_params.preferred_address.is_some();
                     }
-                    // RFC 9000 section 9.6.1: the handshake is confirmed, so the client may
-                    // move to the preferred address.
-                    self.pending_preferred_migration = self.config.use_preferred_address
-                        && self.peer_params.preferred_address.is_some();
                 }
             }
         }
